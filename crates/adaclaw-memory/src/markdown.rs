@@ -41,8 +41,10 @@ impl MarkdownMemory {
     }
 
     fn key_to_path(&self, key: &str) -> PathBuf {
-        // Sanitise: strip characters / sequences that could allow path traversal.
-        let safe_key = key.replace(['/', '\\', '\0'], "_").replace("..", "__");
+        // Sanitize all path-traversal and Windows-illegal filename chars (`:`, `*`, `?`, `"`, `<`, `>`, `|`).
+        let safe_key = key
+            .replace(['/', '\\', '\0', ':', '*', '?', '"', '<', '>', '|'], "_")
+            .replace("..", "__");
         let safe_key = safe_key.trim_matches(|c| c == '_' || c == '.').to_string();
         let safe_key = if safe_key.is_empty() {
             "_".to_string()
@@ -98,7 +100,8 @@ impl MarkdownMemory {
 // ── Front-matter helpers ──────────────────────────────────────────────────────
 
 fn parse_markdown_entry(raw: &str) -> Option<MemoryEntry> {
-    let stripped = raw.strip_prefix("---\n")?;
+    let normalized = raw.replace("\r\n", "\n");
+    let stripped = normalized.strip_prefix("---\n")?;
     let (front, rest) = stripped.split_once("\n---\n")?;
 
     let mut key = String::new();
@@ -139,6 +142,7 @@ fn parse_markdown_entry(raw: &str) -> Option<MemoryEntry> {
         category: str_to_category(&category),
         session,
         topic,
+        agent_id: None,
     })
 }
 
@@ -213,6 +217,7 @@ impl Memory for MarkdownMemory {
             category,
             session: session.map(ToString::to_string),
             topic: topic.map(ToString::to_string),
+            agent_id: None,
         };
         self.write_entry(&entry)
     }
@@ -251,20 +256,22 @@ impl Memory for MarkdownMemory {
             })
             .collect();
 
-        // Simple relevance: entries where query appears more often rank higher
-        results.sort_by(|a, b| {
-            let count = |e: &MemoryEntry| {
-                let hay = e.content.to_lowercase();
-                let mut count = 0usize;
-                let mut pos = 0;
-                while let Some(idx) = hay[pos..].find(&query_lower) {
-                    count += 1;
-                    pos += idx + query_lower.len();
-                }
-                count
-            };
-            count(b).cmp(&count(a))
-        });
+        // Simple relevance: guard against empty query (which previously looped forever!).
+        if !query_lower.is_empty() {
+            results.sort_by(|a, b| {
+                let count = |e: &MemoryEntry| {
+                    let hay = e.content.to_lowercase();
+                    let mut count = 0usize;
+                    let mut pos = 0;
+                    while let Some(idx) = hay[pos..].find(&query_lower) {
+                        count += 1;
+                        pos += idx + query_lower.len();
+                    }
+                    count
+                };
+                count(b).cmp(&count(a))
+            });
+        }
 
         results.truncate(limit);
         Ok(results)

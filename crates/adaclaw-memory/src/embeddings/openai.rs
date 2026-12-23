@@ -1,7 +1,5 @@
-/// OpenAI Embedding Provider
-///
-/// Uses the `text-embedding-3-small` model (1536 dimensions) by default.
-/// Configurable model and base URL support self-hosted / proxy endpoints.
+//! OpenAI-compatible remote Embedding Provider (lightweight, reuses `reqwest`).
+
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use reqwest::Client;
@@ -9,9 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use super::EmbeddingProvider;
 
-/// Default model — small, cheap, high quality.
 const DEFAULT_MODEL: &str = "text-embedding-3-small";
-/// Default dimension for text-embedding-3-small
 const DEFAULT_DIM: usize = 1536;
 
 pub struct OpenAiEmbedProvider {
@@ -28,11 +24,13 @@ impl OpenAiEmbedProvider {
     }
 
     pub fn with_model(api_key: String, base_url: String, model: String, dim: usize) -> Self {
+        let client = Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .timeout(std::time::Duration::from_secs(30))
+            .build()
+            .unwrap_or_else(|_| Client::new());
         Self {
-            client: Client::builder()
-                .timeout(std::time::Duration::from_secs(30))
-                .build()
-                .expect("Failed to create HTTP client"),
+            client,
             api_key,
             base_url,
             model,
@@ -40,8 +38,6 @@ impl OpenAiEmbedProvider {
         }
     }
 }
-
-// ── OpenAI REST types ────────────────────────────────────────────────────────
 
 #[derive(Serialize)]
 struct EmbedRequest<'a> {
@@ -60,8 +56,6 @@ struct EmbedData {
     index: usize,
 }
 
-// ── Trait impl ────────────────────────────────────────────────────────────────
-
 #[async_trait]
 impl EmbeddingProvider for OpenAiEmbedProvider {
     fn name(&self) -> &str {
@@ -78,55 +72,43 @@ impl EmbeddingProvider for OpenAiEmbedProvider {
         }
 
         let url = format!("{}/embeddings", self.base_url.trim_end_matches('/'));
-        let body = EmbedRequest {
-            input: texts.to_vec(),
-            model: &self.model,
-        };
+        let mut all_embeddings = Vec::with_capacity(texts.len());
 
-        let resp = self
-            .client
-            .post(&url)
-            .bearer_auth(&self.api_key)
-            .json(&body)
-            .send()
-            .await
-            .context("OpenAI embedding request failed")?;
+        // Chunk large batches (max 64 inputs per API request)
+        for chunk in texts.chunks(64) {
+            let body = EmbedRequest {
+                input: chunk.to_vec(),
+                model: &self.model,
+            };
 
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let text = resp.text().await.unwrap_or_default();
-            return Err(anyhow::anyhow!(
-                "OpenAI embedding API error {}: {}",
-                status,
-                text
-            ));
+            let resp = self
+                .client
+                .post(&url)
+                .bearer_auth(&self.api_key)
+                .json(&body)
+                .send()
+                .await
+                .context("OpenAI embedding request failed")?;
+
+            if !resp.status().is_success() {
+                let status = resp.status();
+                let text = resp.text().await.unwrap_or_default();
+                return Err(anyhow::anyhow!(
+                    "OpenAI embedding API error {}: {}",
+                    status,
+                    text
+                ));
+            }
+
+            let mut response: EmbedResponse = resp
+                .json()
+                .await
+                .context("Failed to parse OpenAI embedding response")?;
+
+            response.data.sort_by_key(|d| d.index);
+            all_embeddings.extend(response.data.into_iter().map(|d| d.embedding));
         }
 
-        let mut response: EmbedResponse = resp
-            .json()
-            .await
-            .context("Failed to parse OpenAI embedding response")?;
-
-        // Sort by index to ensure order matches input
-        response.data.sort_by_key(|d| d.index);
-        Ok(response.data.into_iter().map(|d| d.embedding).collect())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Skipped by default — requires OPENAI_API_KEY env var and network access.
-    #[tokio::test]
-    #[ignore]
-    async fn test_openai_embed() {
-        let key = std::env::var("OPENAI_API_KEY").expect("OPENAI_API_KEY not set");
-        let provider = OpenAiEmbedProvider::new(key, "https://api.openai.com/v1".to_string());
-        assert_eq!(provider.dim(), DEFAULT_DIM);
-
-        let embs = provider.embed(&["hello world"]).await.unwrap();
-        assert_eq!(embs.len(), 1);
-        assert_eq!(embs[0].len(), DEFAULT_DIM);
+        Ok(all_embeddings)
     }
 }

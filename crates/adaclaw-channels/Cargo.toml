@@ -16,8 +16,10 @@ default = []
 matrix = []
 
 [dependencies]
-adaclaw-core = { path = "../adaclaw-core", version = "0.1.0" }
+adaclaw-core = { path = "../adaclaw-core", version = "0.1.2" }
+adaclaw-security = { path = "../adaclaw-security", version = "0.1.2" }
 anyhow = "1.0"
+subtle = "2"
 async-trait = "0.1"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

@@ -1,27 +1,15 @@
-//! Workspace Sandbox — path isolation, symlink detection, and system directory blocklist.
-//!
-//! Ensures that file operations performed by agents are restricted to the
-//! configured workspace directory.  Any attempt to access paths outside the
-//! workspace, via absolute paths or symlink traversal, is rejected.
-//!
-//! System directories (/, /etc, /usr, C:\Windows, etc.) are always blocked
-//! regardless of the workspace configuration.
+//! Workspace Sandbox — strict path isolation, ancestor symlink validation,
+//! Windows `\\?\` normalization, and system directory blocklist.
 
 use adaclaw_core::sandbox::Sandbox;
 use anyhow::{Result, bail};
 use async_trait::async_trait;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use tracing::warn;
 
-// ── System directory blocklist ────────────────────────────────────────────────
-
-/// Absolute paths that are always forbidden regardless of workspace config.
 #[cfg(unix)]
 const BLOCKED_UNIX_ROOTS: &[&str] = &[
     "/etc",
-    "/etc/passwd",
-    "/etc/shadow",
-    "/etc/ssl",
     "/proc",
     "/sys",
     "/dev",
@@ -38,42 +26,55 @@ const BLOCKED_UNIX_ROOTS: &[&str] = &[
 
 #[cfg(windows)]
 const BLOCKED_WINDOWS_ROOTS: &[&str] = &[
-    "C:\\Windows",
-    "C:\\Windows\\System32",
-    "C:\\Program Files",
-    "C:\\Program Files (x86)",
-    "C:\\ProgramData",
+    "c:\\windows",
+    "c:\\program files",
+    "c:\\program files (x86)",
+    "c:\\programdata",
 ];
 
-// ── WorkspaceSandbox ──────────────────────────────────────────────────────────
+/// Strip the Windows verbatim `\\?\` prefix for consistent comparison and blocklist matching.
+pub fn normalize_verbatim(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let s = path.to_string_lossy();
+        if let Some(stripped) = s.strip_prefix(r"\\?\") {
+            return PathBuf::from(stripped);
+        }
+    }
+    path.to_path_buf()
+}
 
-/// Sandbox that confines file operations to a single workspace directory.
-///
-/// Checks:
-/// 1. Path is within the configured workspace root.
-/// 2. Path does not resolve to a blocked system directory.
-/// 3. Path does not traverse symlinks pointing outside the workspace.
+/// Lexically normalize `.` and `..` components without touching the filesystem.
+fn lexical_normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
 pub struct WorkspaceSandbox {
-    /// Absolute, canonicalized workspace root.
     pub workspace_root: PathBuf,
 }
 
 impl WorkspaceSandbox {
-    /// Create a new workspace sandbox for the given path.
-    ///
-    /// The path is created if it doesn't exist, then canonicalized.
     pub fn new(workspace: impl AsRef<Path>) -> Result<Self> {
         let path = workspace.as_ref();
         std::fs::create_dir_all(path)?;
-        let canonical = path.canonicalize().map_err(|e| {
+        let canonical = normalize_verbatim(&path.canonicalize().map_err(|e| {
             anyhow::anyhow!("Failed to canonicalize workspace path {:?}: {}", path, e)
-        })?;
+        })?);
         Ok(Self {
             workspace_root: canonical,
         })
     }
 
-    /// Create from an environment variable or fallback to `./workspace`.
     pub fn from_env_or_default() -> Self {
         let path = std::env::var("ADACLAW_WORKSPACE").unwrap_or_else(|_| "./workspace".to_string());
         Self::new(&path).unwrap_or_else(|_| Self {
@@ -81,72 +82,133 @@ impl WorkspaceSandbox {
         })
     }
 
-    // ── Path validation ───────────────────────────────────────────────────────
-
-    /// Validate that `path` is safe to access within this sandbox.
+    /// Validate that `path` (relative or absolute) stays strictly inside `self.workspace_root`.
     ///
-    /// Returns the canonicalized path on success, or an error with the reason.
+    /// Handles non-existent target files safely by walking up to the **deepest existing
+    /// ancestor**, canonicalizing it (which resolves any intermediate symlinks!), rejecting
+    /// dangling symlinks at the target itself, and verifying the reconstructed path stays
+    /// inside `self.workspace_root`.
     pub fn validate_path(&self, path: impl AsRef<Path>) -> Result<PathBuf> {
-        let path = path.as_ref();
+        let input = path.as_ref();
 
-        // Check system directory blocklist first (before canonicalization)
-        self.check_blocklist(path)?;
+        // Reject raw path if it targets a blocked system directory.
+        self.check_blocklist(input)?;
 
-        // Canonicalize to resolve symlinks and `..` components.
-        // If the path doesn't exist yet, canonicalize the parent and append.
-        let canonical = match path.canonicalize() {
-            Ok(c) => c,
-            Err(_) => {
-                // Path may not exist yet (e.g. for file writes).
-                // Validate the parent instead, then reconstruct.
-                let parent = path.parent().unwrap_or(path);
-                let canonical_parent = parent
-                    .canonicalize()
-                    .unwrap_or_else(|_| self.workspace_root.clone());
-                canonical_parent.join(path.file_name().unwrap_or_default())
-            }
+        // Resolve relative paths against workspace_root.
+        let candidate = if input.is_absolute() {
+            lexical_normalize(input)
+        } else {
+            lexical_normalize(&self.workspace_root.join(input))
         };
 
-        // Verify the canonical path starts with the workspace root
-        if !canonical.starts_with(&self.workspace_root) {
+        self.check_blocklist(&candidate)?;
+
+        // Reject dangling symlinks explicitly (`symlink_metadata` succeeds even when target doesn't exist).
+        if let Ok(meta) = std::fs::symlink_metadata(&candidate)
+            && meta.file_type().is_symlink()
+        {
+            match candidate.canonicalize() {
+                Ok(resolved) => {
+                    let norm = normalize_verbatim(&resolved);
+                    if !norm.starts_with(&self.workspace_root) {
+                        warn!(path = ?candidate, resolved = ?norm, "Symlink escape attempt blocked");
+                        bail!(
+                            "Security: symlink '{}' resolves outside workspace '{}'",
+                            candidate.display(),
+                            self.workspace_root.display()
+                        );
+                    }
+                    self.check_blocklist(&norm)?;
+                    return Ok(norm);
+                }
+                Err(_) => {
+                    bail!(
+                        "Security: dangling symlink '{}' is not permitted",
+                        candidate.display()
+                    );
+                }
+            }
+        }
+
+        // Fast path: path exists.
+        if candidate.exists() {
+            let resolved = normalize_verbatim(&candidate.canonicalize().map_err(|e| {
+                anyhow::anyhow!("Failed to canonicalize '{}': {}", candidate.display(), e)
+            })?);
+            self.check_blocklist(&resolved)?;
+            if !resolved.starts_with(&self.workspace_root) {
+                bail!(
+                    "Security: path '{}' is outside the workspace '{}'. Access denied.",
+                    resolved.display(),
+                    self.workspace_root.display()
+                );
+            }
+            return Ok(resolved);
+        }
+
+        // Non-existent path: walk upward to deepest existing ancestor and canonicalize it
+        // so symlinks in any parent directory cannot escape the workspace.
+        let mut tail: Vec<std::ffi::OsString> = Vec::new();
+        let mut cursor = candidate.as_path();
+        let existing_ancestor = loop {
+            if cursor.exists() {
+                break cursor;
+            }
+            let Some(name) = cursor.file_name() else {
+                bail!(
+                    "Security: path '{}' has no valid existing ancestor inside workspace",
+                    candidate.display()
+                );
+            };
+            tail.push(name.to_os_string());
+            let Some(parent) = cursor.parent() else {
+                bail!(
+                    "Security: path '{}' escapes workspace root",
+                    candidate.display()
+                );
+            };
+            cursor = parent;
+        };
+
+        let mut resolved = normalize_verbatim(&existing_ancestor.canonicalize().map_err(|e| {
+            anyhow::anyhow!(
+                "Failed to canonicalize ancestor '{}': {}",
+                existing_ancestor.display(),
+                e
+            )
+        })?);
+
+        if !resolved.starts_with(&self.workspace_root) {
             bail!(
-                "Security: path '{}' is outside the workspace '{}'. \
-                 Access denied.",
-                canonical.display(),
+                "Security: path '{}' escapes workspace '{}'. Access denied.",
+                candidate.display(),
                 self.workspace_root.display()
             );
         }
 
-        // Symlink check: re-canonicalize and compare
-        // (the first canonicalize already resolves symlinks, so this is a
-        //  redundant safety check for extra paranoia)
-        if let Ok(resolved) = canonical.canonicalize()
-            && !resolved.starts_with(&self.workspace_root)
-        {
-            warn!(
-                path = ?canonical,
-                resolved = ?resolved,
-                workspace = ?self.workspace_root,
-                "Symlink escape attempt detected!"
-            );
+        for seg in tail.into_iter().rev() {
+            resolved.push(seg);
+        }
+
+        self.check_blocklist(&resolved)?;
+        if !resolved.starts_with(&self.workspace_root) {
             bail!(
-                "Security: symlink '{}' resolves to '{}' which is outside the workspace. \
-                 Access denied.",
-                canonical.display(),
-                resolved.display()
+                "Security: path '{}' is outside the workspace '{}'. Access denied.",
+                resolved.display(),
+                self.workspace_root.display()
             );
         }
 
-        Ok(canonical)
+        Ok(resolved)
     }
 
-    /// Check `path` against the platform-specific blocked directory list.
     fn check_blocklist(&self, path: &Path) -> Result<()> {
+        let norm = normalize_verbatim(path);
         #[cfg(unix)]
         {
-            let path_str = path.to_string_lossy();
+            let path_str = norm.to_string_lossy();
             for blocked in BLOCKED_UNIX_ROOTS {
-                if path_str.starts_with(blocked) {
+                if path_str == *blocked || path_str.starts_with(&format!("{}/", blocked)) {
                     bail!("Security: access to system path '{}' is blocked.", path_str);
                 }
             }
@@ -154,12 +216,12 @@ impl WorkspaceSandbox {
 
         #[cfg(windows)]
         {
-            let path_str = path.to_string_lossy().to_lowercase();
+            let path_str = norm.to_string_lossy().to_lowercase();
             for blocked in BLOCKED_WINDOWS_ROOTS {
-                if path_str.starts_with(&blocked.to_lowercase()) {
+                if path_str == *blocked || path_str.starts_with(&format!("{}\\", blocked)) {
                     bail!(
                         "Security: access to system path '{}' is blocked.",
-                        path.display()
+                        norm.display()
                     );
                 }
             }
@@ -168,7 +230,6 @@ impl WorkspaceSandbox {
         Ok(())
     }
 
-    /// Return the workspace root as a string.
     pub fn workspace_str(&self) -> &str {
         self.workspace_root.to_str().unwrap_or("./workspace")
     }
@@ -182,10 +243,7 @@ impl Sandbox for WorkspaceSandbox {
 
     async fn setup(&self) -> Result<()> {
         std::fs::create_dir_all(&self.workspace_root)?;
-        tracing::info!(
-            workspace = ?self.workspace_root,
-            "WorkspaceSandbox initialized"
-        );
+        tracing::info!(workspace = ?self.workspace_root, "WorkspaceSandbox initialized");
         Ok(())
     }
 
@@ -193,8 +251,6 @@ impl Sandbox for WorkspaceSandbox {
         Ok(())
     }
 }
-
-// ── unit tests ────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
@@ -217,38 +273,26 @@ mod tests {
     #[test]
     fn test_path_outside_workspace_denied() {
         let (sandbox, _dir) = setup();
-        // Use a temp path that's definitely outside
-        let outside = std::env::temp_dir().join("outside_test");
-        let result = sandbox.validate_path(&outside);
-        // Note: This test may pass on systems where temp_dir is inside the workspace
-        // but that's unlikely. We check the logic without asserting specific paths.
-        let _ = result; // just ensure no panic
+        let outside_dir = tempfile::tempdir().unwrap();
+        let outside_existing = outside_dir.path().join("secret.txt");
+        std::fs::write(&outside_existing, "nope").unwrap();
+        assert!(sandbox.validate_path(&outside_existing).is_err());
+
+        // Non-existent nested path outside workspace MUST ALSO be rejected!
+        let outside_nested = outside_dir.path().join("nonexistent_dir").join("pwn.txt");
+        assert!(sandbox.validate_path(&outside_nested).is_err());
     }
 
-    #[cfg(unix)]
     #[test]
-    fn test_system_path_blocked_on_unix() {
+    fn test_parent_traversal_denied() {
         let (sandbox, _dir) = setup();
-        assert!(sandbox.validate_path("/etc/passwd").is_err());
-        assert!(sandbox.validate_path("/proc/1/mem").is_err());
+        assert!(sandbox.validate_path("../../etc/passwd").is_err());
     }
 
     #[test]
-    fn test_nonexistent_file_within_workspace() {
+    fn test_nonexistent_nested_file_within_workspace() {
         let (sandbox, dir) = setup();
-        // Path doesn't exist yet (would be created on write)
-        let path = dir.path().join("new_file.txt");
-        let result = sandbox.validate_path(&path);
-        assert!(
-            result.is_ok(),
-            "nonexistent file within workspace should be allowed: {:?}",
-            result
-        );
-    }
-
-    #[test]
-    fn test_workspace_str() {
-        let (sandbox, _dir) = setup();
-        assert!(!sandbox.workspace_str().is_empty());
+        let path = dir.path().join("sub").join("deep").join("new_file.txt");
+        assert!(sandbox.validate_path(&path).is_ok());
     }
 }

@@ -113,6 +113,16 @@ impl EstopController {
         }
     }
 
+    /// Create an ephemeral in-memory estop controller (for tests / non-persistent CLI).
+    pub fn new_in_memory() -> Self {
+        let (tx, _) = broadcast::channel(32);
+        Self {
+            state: Arc::new(RwLock::new(EstopState::default())),
+            state_path: PathBuf::new(),
+            notify_tx: tx,
+        }
+    }
+
     // ── State queries ─────────────────────────────────────────────────────────
 
     /// Returns `true` if any estop level is currently active.
@@ -240,12 +250,15 @@ impl EstopController {
     // ── Persistence ───────────────────────────────────────────────────────────
 
     fn persist(&self) -> Result<()> {
+        if self.state_path.as_os_str().is_empty() {
+            return Ok(());
+        }
         if let Some(parent) = self.state_path.parent()
             && !parent.as_os_str().is_empty()
         {
             std::fs::create_dir_all(parent)?;
         }
-        let s = self.state.read().unwrap();
+        let s = self.state.read().unwrap_or_else(|e| e.into_inner());
         let json = serde_json::to_string_pretty(&*s)?;
         std::fs::write(&self.state_path, json).map_err(|e| {
             error!(

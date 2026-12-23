@@ -1,19 +1,13 @@
-//! `SecretStore` — 运行时密钥加密存储
-//!
-//! ## Phase 14-P1-2 改进
-//!
-//! - `decrypt()` 现在返回 `secrecy::Secret<String>` 而非裸 `String`。
-//!   解密后的明文被 `Secret<T>` 包装，`Debug` 输出为 `[REDACTED]`，
-//!   防止在日志、panic 报告或内存 dump 中意外泄露 API 密钥。
-//! - 调用方需要明文时，必须显式调用 `.expose_secret()` ——
-//!   此调用点即密钥暴露位置，便于审计。
+//! `SecretStore` — Runtime AEAD secret encryption using ChaCha20-Poly1305 with
+//! `zeroize` enabled on cipher state and `secrecy::Secret<String>` return values.
 
 use anyhow::{Result, anyhow};
 use chacha20poly1305::{
     ChaCha20Poly1305, Nonce,
-    aead::{Aead, AeadCore, KeyInit, OsRng},
+    aead::{Aead, AeadCore, KeyInit, OsRng, Payload},
 };
 use secrecy::Secret;
+use zeroize::Zeroizing;
 
 pub struct SecretStore {
     cipher: ChaCha20Poly1305,
@@ -25,15 +19,32 @@ impl SecretStore {
         Self { cipher }
     }
 
+    /// Generate a 256-bit key wrapped in [`Zeroizing`] so it is wiped on drop.
+    pub fn generate_zeroizing_key() -> Zeroizing<[u8; 32]> {
+        Zeroizing::new(ChaCha20Poly1305::generate_key(&mut OsRng).into())
+    }
+
     pub fn generate_key() -> [u8; 32] {
         ChaCha20Poly1305::generate_key(&mut OsRng).into()
     }
 
     pub fn encrypt(&self, plaintext: &str) -> Result<Vec<u8>> {
-        let nonce = ChaCha20Poly1305::generate_nonce(&mut OsRng); // 96-bits; unique per message
+        self.encrypt_with_aad(plaintext, b"")
+    }
+
+    /// Encrypt with Associated Authenticated Data (e.g., secret name) to prevent
+    /// ciphertext substitution between different secret slots.
+    pub fn encrypt_with_aad(&self, plaintext: &str, aad: &[u8]) -> Result<Vec<u8>> {
+        let nonce = ChaCha20Poly1305::generate_nonce(&mut OsRng);
         let mut ciphertext = self
             .cipher
-            .encrypt(&nonce, plaintext.as_bytes())
+            .encrypt(
+                &nonce,
+                Payload {
+                    msg: plaintext.as_bytes(),
+                    aad,
+                },
+            )
             .map_err(|e| anyhow!("Encryption failed: {:?}", e))?;
 
         let mut result = nonce.to_vec();
@@ -41,12 +52,11 @@ impl SecretStore {
         Ok(result)
     }
 
-    /// Decrypt ciphertext and return the plaintext wrapped in [`Secret`].
-    ///
-    /// The returned `Secret<String>` redacts itself in `Debug` / `Display`
-    /// output.  Call `.expose_secret()` only at the point where the raw
-    /// value is actually needed (e.g. building an `Authorization` header).
     pub fn decrypt(&self, encrypted: &[u8]) -> Result<Secret<String>> {
+        self.decrypt_with_aad(encrypted, b"")
+    }
+
+    pub fn decrypt_with_aad(&self, encrypted: &[u8], aad: &[u8]) -> Result<Secret<String>> {
         if encrypted.len() < 12 {
             return Err(anyhow!("Invalid ciphertext length"));
         }
@@ -55,7 +65,13 @@ impl SecretStore {
 
         let plaintext = self
             .cipher
-            .decrypt(nonce, ciphertext)
+            .decrypt(
+                nonce,
+                Payload {
+                    msg: ciphertext,
+                    aad,
+                },
+            )
             .map_err(|e| anyhow!("Decryption failed: {:?}", e))?;
 
         let s = String::from_utf8(plaintext).map_err(|e| anyhow!("Invalid UTF-8: {:?}", e))?;

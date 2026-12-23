@@ -168,7 +168,11 @@ impl WeComState {
         msg_encrypt: &str,
     ) -> bool {
         if self.token.is_empty() {
-            return true; // 未配置 token，跳过验证
+            warn!(
+                channel = "wechat_work",
+                "WeCom token not configured — rejecting unauthenticated webhook"
+            );
+            return false;
         }
         let mut params = [self.token.as_str(), timestamp, nonce, msg_encrypt];
         params.sort_unstable();
@@ -176,7 +180,8 @@ impl WeComState {
         let mut hasher = Sha1::new();
         hasher.update(joined.as_bytes());
         let result = format!("{:x}", hasher.finalize());
-        result == msg_signature
+        use subtle::ConstantTimeEq;
+        bool::from(result.as_bytes().ct_eq(msg_signature.as_bytes()))
     }
 
     /// AES-CBC 解密企业微信消息
@@ -371,12 +376,22 @@ impl Channel for WeComChannel {
 
     async fn send(&self, msg: OutboundMessage) -> Result<()> {
         let response_url = &msg.target_session_id;
-        if response_url.is_empty() || !response_url.starts_with("http") {
+        if response_url.is_empty() || !response_url.starts_with("https://") {
             return Err(anyhow!(
-                "WeCom: invalid session_id (expected response_url): '{}'",
+                "WeCom: invalid session_id (expected HTTPS response_url): '{}'",
                 response_url
             ));
         }
+
+        // SSRF + official WeCom domain allowlist
+        adaclaw_security::ssrf::check_ssrf_url_with_allowlist(
+            response_url,
+            &[
+                "qyapi.weixin.qq.com".to_string(),
+                "*.weixin.qq.com".to_string(),
+            ],
+        )
+        .await?;
 
         let content = match &msg.content {
             MessageContent::Text(t) => t.clone(),
@@ -597,5 +612,11 @@ fn extract_xml_tag(xml: &str, tag: &str) -> Option<String> {
     let close = format!("</{}>", tag);
     let start = xml.find(&open)? + open.len();
     let end = xml[start..].find(&close)?;
-    Some(xml[start..start + end].trim().to_string())
+    let raw = xml[start..start + end].trim();
+    // Real WeCom callbacks wrap payload in `<![CDATA[...]]>`.
+    let cleaned = raw
+        .strip_prefix("<![CDATA[")
+        .and_then(|s| s.strip_suffix("]]>"))
+        .unwrap_or(raw);
+    Some(cleaned.trim().to_string())
 }

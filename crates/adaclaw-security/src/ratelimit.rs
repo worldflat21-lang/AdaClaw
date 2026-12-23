@@ -135,6 +135,12 @@ pub struct RateLimiter {
     daily_cost: Mutex<(f64, DateTime<Utc>)>,
 }
 
+impl Default for RateLimiter {
+    fn default() -> Self {
+        Self::new(RateLimitConfig::default())
+    }
+}
+
 impl RateLimiter {
     /// Create a new `RateLimiter` from the given config.
     pub fn new(config: RateLimitConfig) -> Self {
@@ -157,7 +163,11 @@ impl RateLimiter {
     pub fn check_message(&self, sender_id: &str, channel: &str) -> Result<(), String> {
         // ── Per-user limit ────────────────────────────────────────────────────
         if self.config.per_user > 0 {
-            let mut map = self.user_counters.lock().unwrap();
+            let mut map = self.user_counters.lock().unwrap_or_else(|e| e.into_inner());
+            // Bounded eviction: prevent unbounded memory growth if many distinct sender IDs arrive.
+            if map.len() > 10_000 {
+                map.retain(|_, c| c.current_count() > 0);
+            }
             let counter = map
                 .entry(sender_id.to_string())
                 .or_insert_with(|| WindowCounter::new(Duration::minutes(1), self.config.per_user));

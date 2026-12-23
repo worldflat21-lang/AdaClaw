@@ -196,12 +196,22 @@ impl Channel for DingTalkChannel {
 
     async fn send(&self, msg: OutboundMessage) -> Result<()> {
         let webhook_url = &msg.target_session_id;
-        if webhook_url.is_empty() || !webhook_url.starts_with("http") {
+        if webhook_url.is_empty() || !webhook_url.starts_with("https://") {
             return Err(anyhow!(
-                "DingTalk: invalid session_id (expected sessionWebhook URL): '{}'",
+                "DingTalk: invalid session_id (expected HTTPS sessionWebhook URL): '{}'",
                 webhook_url
             ));
         }
+
+        // SSRF + official DingTalk host verification
+        adaclaw_security::ssrf::check_ssrf_url_with_allowlist(
+            webhook_url,
+            &[
+                "oapi.dingtalk.com".to_string(),
+                "*.dingtalk.com".to_string(),
+            ],
+        )
+        .await?;
 
         let content = match &msg.content {
             MessageContent::Text(t) => t.clone(),
@@ -265,7 +275,8 @@ async fn handle_dingtalk_webhook(
         let expected =
             base64::engine::general_purpose::STANDARD.encode(mac.finalize().into_bytes());
 
-        if expected != sign {
+        use subtle::ConstantTimeEq;
+        if !bool::from(expected.as_bytes().ct_eq(sign.as_bytes())) {
             warn!(channel = "dingtalk", "Signature verification failed");
             return StatusCode::FORBIDDEN;
         }

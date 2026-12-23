@@ -1,10 +1,11 @@
 pub mod approval;
 pub mod audit;
+pub mod context;
 pub mod estop;
 pub mod otp;
 pub mod ratelimit;
 pub mod sandbox;
 pub mod scrub;
 pub mod secrets;
-/// Phase 14-P1-1: SSRF protection — DNS-resolution-level IP filtering.
+/// SSRF protection — strict URL parsing, IPv4/IPv6 filtering, and DNS pinning.
 pub mod ssrf;

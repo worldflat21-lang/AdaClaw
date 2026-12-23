@@ -209,7 +209,7 @@ impl AuditLogger {
 
         debug!(json = %json, "Audit event");
 
-        let mut file = self.file.lock().unwrap();
+        let mut file = self.file.lock().unwrap_or_else(|e| e.into_inner());
         if let Err(e) = writeln!(file, "{}", json) {
             warn!(error = %e, path = ?self.path, "Failed to write audit event to log");
         }

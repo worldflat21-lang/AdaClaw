@@ -16,48 +16,35 @@ use uuid::Uuid;
 
 // ── Glob 通配符匹配（来自 moltis gating.rs，适配 AdaClaw）──────────────────────
 
-/// 支持 `*` 通配符的简单 glob 匹配。
-///
-/// `*` 可匹配任意长度的字符序列（包括空串）。
-/// `pattern` 和 `text` 均应提前 `.to_lowercase()`（调用方负责大小写折叠）。
-///
-/// 示例（调用方已转小写）：
-/// - `"admin_*"` 匹配 `"admin_alice"`
-/// - `"*@example.com"` 匹配 `"user@example.com"`
-/// - `"user_*_admin"` 匹配 `"user_123_admin"`
+/// Standard two-pointer glob matcher supporting `*` with proper backtracking
+/// (fixes greedy bug where `"a*b"` failed to match `"abxb"`).
 fn glob_match_pattern(pattern: &str, text: &str) -> bool {
-    let parts: Vec<&str> = pattern.split('*').collect();
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_idx: Option<usize> = None;
+    let mut match_idx = 0usize;
 
-    // 没有 * — 直接精确比较
-    if parts.len() == 1 {
-        return pattern == text;
-    }
-
-    let mut pos = 0usize; // 当前在 text 中已消费到的字节位置
-
-    for (i, part) in parts.iter().enumerate() {
-        if part.is_empty() {
-            continue;
-        }
-        match text[pos..].find(part) {
-            Some(idx) => {
-                // 第一段必须从 text 开头匹配（pattern 不以 * 开头）
-                if i == 0 && idx != 0 {
-                    return false;
-                }
-                pos += idx + part.len();
-            }
-            None => return false,
+    while ti < t.len() {
+        if pi < p.len() && p[pi] == t[ti] {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_idx = Some(pi);
+            match_idx = ti;
+            pi += 1;
+        } else if let Some(s) = star_idx {
+            pi = s + 1;
+            match_idx += 1;
+            ti = match_idx;
+        } else {
+            return false;
         }
     }
-
-    // 最后一段必须恰好到 text 末尾（除非 pattern 以 * 结尾）
-    let last = parts.last().copied().unwrap_or("");
-    if last.is_empty() {
-        true
-    } else {
-        pos == text.len()
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
     }
+    pi == p.len()
 }
 
 // ── BaseChannel ───────────────────────────────────────────────────────────────
@@ -111,26 +98,19 @@ impl BaseChannel {
 
     // ── 白名单检查 ────────────────────────────────────────────────────────────
 
-    /// 检查 sender_id 是否在白名单中。
+    /// Deny-by-default sender allowlist check (Layer 3).
     ///
-    /// # 规则
-    /// 1. `allow_from` 为空 → 放行所有人
-    /// 2. 支持精确匹配（`"123456"`）
-    /// 3. 支持 `"id|username"` 复合格式（来自 picoclaw 设计）：
-    ///    - `"123456"` 可匹配 `"123456|alice"`
-    ///    - `"alice"` 或 `"@alice"` 可匹配 `"123456|alice"`
-    /// 4. 支持 glob `*` 通配符（来自 moltis gating.rs）：
-    ///    - `"admin_*"` 可匹配 `"admin_alice"`、`"admin_bob"` 等
-    ///    - `"*@corp.com"` 可匹配 `"user@corp.com"`
-    ///    - 通配符匹配不区分大小写
+    /// - Local `"cli"` channel is allowed even when `allow_from` is empty.
+    /// - All networked channels require an explicit `allow_from` list (set
+    ///   `allow_from = ["*"]` to explicitly allow all senders).
     pub fn is_allowed(&self, sender_id: &str) -> bool {
         if self.allow_from.is_empty() {
-            return true;
+            return self.name == "cli";
         }
         self.matches_allowlist(sender_id, &self.allow_from)
     }
 
-    /// 检查群组发送者是否被允许。
+    /// 检查群组发送者是否被允许（默认拒绝，除非显式配置白名单或 `"*"`）。
     pub fn is_group_allowed(&self, sender_id: &str) -> bool {
         let list = if self.allow_from_groups.is_empty() {
             &self.allow_from
@@ -138,7 +118,7 @@ impl BaseChannel {
             &self.allow_from_groups
         };
         if list.is_empty() {
-            return true;
+            return self.name == "cli";
         }
         self.matches_allowlist(sender_id, list)
     }
@@ -295,13 +275,25 @@ mod tests {
         assert!(glob_match_pattern("*", ""));
     }
 
-    // ── BaseChannel::is_allowed — 精确匹配（原有行为不变）────────────────────
+    #[test]
+    fn glob_backtracks_correctly() {
+        assert!(glob_match_pattern("a*b", "abxb"));
+        assert!(glob_match_pattern("*foo*bar*", "xxfooyyfoozzbarww"));
+    }
 
     #[test]
-    fn empty_allowlist_permits_all() {
-        let ch = BaseChannel::new("test");
-        assert!(ch.is_allowed("anyone"));
-        assert!(ch.is_allowed("12345"));
+    fn empty_allowlist_denies_remote_channels_by_default() {
+        let ch = BaseChannel::new("telegram");
+        assert!(!ch.is_allowed("anyone"));
+        assert!(!ch.is_allowed("12345"));
+
+        // Local CLI remains permitted without explicit allow_from
+        let cli = BaseChannel::new("cli");
+        assert!(cli.is_allowed("local"));
+
+        // Explicit wildcard opts into open access
+        let open = BaseChannel::new("telegram").with_allow_from(vec!["*".into()]);
+        assert!(open.is_allowed("anyone"));
     }
 
     #[test]

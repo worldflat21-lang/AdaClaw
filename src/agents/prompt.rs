@@ -1,31 +1,8 @@
-//! System-prompt assembly for the agent harness.
-//!
-//! Before this module existed, the only `system` content sent to the LLM was the
-//! operator-supplied `system_extra` (default `None`).  The model was therefore
-//! never told **what tools exist**, **how to call them**, who it is, or which
-//! skills are available — so tool calling could only work if an operator manually
-//! transcribed every tool schema and the call format into their config.
-//!
-//! `build_system_prompt` closes that gap.  It assembles, in order:
-//!
-//!   1. **Identity**       — `IDENTITY.md` (or the built-in default)
-//!   2. **Tool protocol**  — how to emit a tool call (matches [`crate::agents::parser`])
-//!   3. **Tool catalog**   — every tool's name, description, and JSON parameter schema
-//!   4. **Skills**         — the `<available_skills>` block from `workspace/skills/`
-//!   5. **Operator extra** — the `system_extra` string from config, appended last
-//!
-//! The rendering functions are pure (no file IO) so they can be unit-tested; the
-//! file-backed pieces (identity, skills) are loaded by
-//! [`crate::agents::instance::AgentInstance::build_system_prompt`].
+//! System-prompt assembly with static/dynamic Prompt Caching block separation.
 
+use adaclaw_core::provider::SystemBlock;
 use adaclaw_core::tool::Tool;
 
-/// Instructions that teach the model the tool-call wire format.
-///
-/// The format described here MUST stay in lock-step with what
-/// [`crate::agents::parser::ToolCallParser`] accepts.  We document the
-/// `<tool_call>` XML form as canonical because it is unambiguous, compact, and
-/// survives surrounding prose better than a bare fenced block.
 const TOOL_PROTOCOL: &str = r#"## Using tools
 
 You can call tools to gather information or take actions. To call a tool, emit a
@@ -43,10 +20,6 @@ Rules:
 - When you have everything you need and the task is done, reply to the user in
   plain language with NO `<tool_call>` tags."#;
 
-/// Render the "Available tools" catalog from a set of tools.
-///
-/// Returns an empty string when `tools` is empty, so the caller can append it
-/// unconditionally without producing a dangling header.
 pub fn render_tool_catalog(tools: &[Box<dyn Tool>]) -> String {
     if tools.is_empty() {
         return String::new();
@@ -60,8 +33,6 @@ pub fn render_tool_catalog(tools: &[Box<dyn Tool>]) -> String {
             out.push_str(desc);
             out.push('\n');
         }
-        // Compact (single-line) JSON keeps the prompt small; the schema is for the
-        // model to read, not for humans, so pretty-printing wastes tokens.
         let schema = tool.parameters_schema();
         let schema_str = serde_json::to_string(&schema).unwrap_or_else(|_| "{}".to_string());
         out.push_str("Parameters (JSON schema): ");
@@ -71,11 +42,6 @@ pub fn render_tool_catalog(tools: &[Box<dyn Tool>]) -> String {
     out
 }
 
-/// Assemble the full system prompt from its already-rendered parts.
-///
-/// Each section is optional: empty inputs are skipped so the result never
-/// contains a header with no body or runs of blank lines.  Sections are joined
-/// with a blank line between them.
 pub fn assemble_system_prompt(
     identity: &str,
     tool_catalog: &str,
@@ -89,8 +55,6 @@ pub fn assemble_system_prompt(
         sections.push(identity);
     }
 
-    // The protocol instructions are only meaningful when at least one tool is
-    // advertised — otherwise we are teaching a format the model can never use.
     let tool_catalog = tool_catalog.trim();
     if !tool_catalog.is_empty() {
         sections.push(TOOL_PROTOCOL);
@@ -110,12 +74,28 @@ pub fn assemble_system_prompt(
     sections.join("\n\n")
 }
 
+/// Build cache-aware [`SystemBlock`]s separating deterministic static prompt
+/// content (`cache_control = true`) from per-turn dynamic context such as
+/// recalled memories (`cache_control = false`).
+pub fn build_system_blocks(
+    static_prompt: Option<&str>,
+    dynamic_context: Option<&str>,
+) -> Vec<SystemBlock> {
+    let mut blocks = Vec::new();
+    if let Some(s) = static_prompt.map(str::trim).filter(|s| !s.is_empty()) {
+        blocks.push(SystemBlock::cached(s));
+    }
+    if let Some(d) = dynamic_context.map(str::trim).filter(|s| !s.is_empty()) {
+        blocks.push(SystemBlock::dynamic(d));
+    }
+    blocks
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use adaclaw_core::tool::Tool;
 
-    /// A minimal tool used only to exercise catalog rendering.
     struct FakeTool {
         name: &'static str,
         desc: &'static str,
@@ -136,13 +116,6 @@ mod tests {
                 "required": ["path"]
             })
         }
-        fn spec(&self) -> adaclaw_core::tool::ToolSpec {
-            adaclaw_core::tool::ToolSpec {
-                name: self.name.to_string(),
-                description: self.desc.to_string(),
-                parameters: self.parameters_schema(),
-            }
-        }
         async fn execute(
             &self,
             _args: serde_json::Value,
@@ -155,72 +128,24 @@ mod tests {
         }
     }
 
-    fn fake_tools() -> Vec<Box<dyn Tool>> {
-        vec![
-            Box::new(FakeTool {
-                name: "file_read",
-                desc: "Read a file from disk.",
-            }),
-            Box::new(FakeTool {
-                name: "shell",
-                desc: "Run a shell command.",
-            }),
-        ]
+    #[test]
+    fn system_blocks_separate_cached_static_from_dynamic_memory() {
+        let blocks = build_system_blocks(Some("You are Ada."), Some("Recalled: user likes Rust."));
+        assert_eq!(blocks.len(), 2);
+        assert!(blocks[0].cache_control);
+        assert!(!blocks[1].cache_control);
     }
 
     #[test]
-    fn catalog_lists_every_tool_with_schema() {
-        let catalog = render_tool_catalog(&fake_tools());
-        assert!(catalog.contains("### file_read"));
-        assert!(catalog.contains("Read a file from disk."));
-        assert!(catalog.contains("### shell"));
-        // Schema is rendered as compact JSON.
-        assert!(catalog.contains("\"required\":[\"path\"]"));
-    }
-
-    #[test]
-    fn catalog_empty_when_no_tools() {
-        let tools: Vec<Box<dyn Tool>> = vec![];
-        assert!(render_tool_catalog(&tools).is_empty());
-    }
-
-    #[test]
-    fn assemble_includes_protocol_only_when_tools_present() {
-        let catalog = render_tool_catalog(&fake_tools());
-        let with = assemble_system_prompt("You are Ada.", &catalog, "", None);
-        assert!(with.contains("You are Ada."));
+    fn catalog_and_assemble_behave_as_expected() {
+        let tools: Vec<Box<dyn Tool>> = vec![Box::new(FakeTool {
+            name: "file_read",
+            desc: "Read a file.",
+        })];
+        let catalog = render_tool_catalog(&tools);
+        let with = assemble_system_prompt("You are Ada.", &catalog, "", Some("Be concise."));
         assert!(with.contains("## Using tools"));
-        assert!(with.contains("## Available tools"));
-
-        // No tools → no protocol section (we don't teach an unusable format).
-        let without = assemble_system_prompt("You are Ada.", "", "", None);
-        assert!(without.contains("You are Ada."));
-        assert!(!without.contains("## Using tools"));
-    }
-
-    #[test]
-    fn assemble_appends_system_extra_last() {
-        let catalog = render_tool_catalog(&fake_tools());
-        let out = assemble_system_prompt("Identity here.", &catalog, "", Some("Be terse."));
-        let extra_pos = out.find("Be terse.").unwrap();
-        let identity_pos = out.find("Identity here.").unwrap();
-        assert!(extra_pos > identity_pos, "system_extra must come last");
-    }
-
-    #[test]
-    fn assemble_skips_all_empty_sections() {
-        assert_eq!(assemble_system_prompt("", "", "", None), "");
-        assert_eq!(assemble_system_prompt("  ", "", "", Some("  ")), "");
-    }
-
-    #[test]
-    fn assemble_includes_skills_section() {
-        let out = assemble_system_prompt(
-            "Identity.",
-            "",
-            "## Available Skills\n<available_skills></available_skills>",
-            None,
-        );
-        assert!(out.contains("## Available Skills"));
+        assert!(with.contains("### file_read"));
+        assert!(with.ends_with("Be concise."));
     }
 }

@@ -7,23 +7,18 @@
 //! - Agent 列表枚举
 
 use crate::agents::instance::AgentInstance;
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
-/// 多 Agent 运行时注册表。
-///
-/// 在 daemon 启动时一次性构建，之后以 `Arc<AgentRegistry>` 形式在任务间共享（只读）。
+/// Deterministic multi-agent runtime registry.
 pub struct AgentRegistry {
-    /// Agent ID → AgentInstance 映射。
-    agents: HashMap<String, AgentInstance>,
-    /// 默认 Agent 的 ID（当路由规则无匹配时使用）。
+    agents: BTreeMap<String, AgentInstance>,
     default_agent_id: String,
 }
 
 impl AgentRegistry {
-    /// 创建空注册表，并指定默认 Agent ID。
     pub fn new(default_agent_id: impl Into<String>) -> Self {
         Self {
-            agents: HashMap::new(),
+            agents: BTreeMap::new(),
             default_agent_id: default_agent_id.into(),
         }
     }

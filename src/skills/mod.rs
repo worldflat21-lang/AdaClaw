@@ -17,4 +17,4 @@
 
 pub mod loader;
 
-pub use loader::{Skill, load_skills, skills_to_prompt};
+pub use loader::{LoadSkillTool, Skill, load_skills, skills_to_prompt};

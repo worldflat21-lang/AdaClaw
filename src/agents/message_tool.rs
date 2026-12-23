@@ -112,11 +112,21 @@ impl Tool for MessageTool {
         })
     }
 
+    fn annotations(&self) -> adaclaw_core::tool::ToolAnnotations {
+        adaclaw_core::tool::ToolAnnotations {
+            read_only: false,
+            destructive: false,
+            concurrency_safe: false,
+            open_world: true,
+        }
+    }
+
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: self.name().to_string(),
             description: self.description().to_string(),
             parameters: self.parameters_schema(),
+            annotations: self.annotations(),
         }
     }
 

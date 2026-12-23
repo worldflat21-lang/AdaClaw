@@ -15,6 +15,7 @@
 //! 12. 等待 Ctrl-C → 优雅关闭
 
 use crate::agents::delegate::DelegateTool;
+use crate::agents::engine::{AgentStreamEvent, TurnOptions};
 use crate::agents::instance::AgentInstance;
 use crate::agents::registry::AgentRegistry;
 use crate::bus::queue::AppMessageBus;
@@ -26,15 +27,22 @@ use crate::state::StateManager;
 use adaclaw_channels::manager::ChannelManager;
 use adaclaw_core::channel::{InboundMessage, MessageBus, MessageContent, OutboundMessage};
 use adaclaw_core::memory::Memory;
+use adaclaw_core::provider::RequestOptions;
+use adaclaw_core::tool::ToolContext;
 use adaclaw_memory::factory::{MemoryFactoryConfig, create_memory, create_memory_with_config};
-use adaclaw_providers::router::create_provider;
+use adaclaw_providers::registry::ProviderOptions;
+use adaclaw_providers::reliable::{FallbackEntry, ReliabilityChain};
+use adaclaw_providers::router::create_provider_with_options;
 use adaclaw_security::{
+    approval::ApprovalManager,
     audit::{AuditKind, AuditLogger},
+    context::SecurityContext,
     estop::EstopController,
+    otp::OtpProvider,
     ratelimit::{RateLimitConfig, RateLimiter},
     sandbox::docker::ContainerEnvironment,
 };
-use adaclaw_server::server::start_server;
+use adaclaw_server::{AppState, DirectReply, ModelInfo, StreamItem, start_server_with_state};
 use anyhow::Result;
 use base64::Engine as _;
 use std::collections::HashMap;
@@ -46,10 +54,14 @@ use tracing::{error, info, warn};
 use uuid::Uuid;
 
 pub async fn start_daemon() -> Result<()> {
-    info!("Starting AdaClaw daemon...");
+    start_daemon_with_config("config.toml").await
+}
 
-    // ── 1. 加载配置 ────────────────────────────────────────────────────────────
-    let config = Config::load();
+pub async fn start_daemon_with_config(config_path: &str) -> Result<()> {
+    info!(config = config_path, "Starting AdaClaw daemon...");
+
+    // ── 1. Fail-fast config load + validation ─────────────────────────────────
+    let config = Config::load_strict(config_path)?;
     info!(
         agents = ?config.agents.keys().collect::<Vec<_>>(),
         memory_backend = %config.memory.backend,
@@ -123,6 +135,43 @@ pub async fn start_daemon() -> Result<()> {
         max_actions_per_hour = %config.security.rate_limit.max_actions_per_hour,
         "Rate limiter initialized"
     );
+
+    // 2e. ApprovalManager + optional OtpProvider + unified SecurityContext
+    let approval_manager = Arc::new(
+        ApprovalManager::new(autonomy_level.clone(), false)
+            .with_auto_approve(config.security.auto_approve.clone())
+            .with_always_ask(config.security.always_ask.clone())
+            .with_timeout_minutes(config.security.approval_timeout_minutes as i64),
+    );
+    let otp_provider: Option<Arc<OtpProvider>> = if config.security.require_otp_for_estop {
+        match std::env::var("ADACLAW_OTP_SECRET") {
+            Ok(sec) if !sec.trim().is_empty() => match OtpProvider::from_base32(&sec) {
+                Ok(p) => {
+                    info!("TOTP provider initialized for estop protection");
+                    Some(Arc::new(p))
+                }
+                Err(e) => {
+                    warn!(error = %e, "Invalid ADACLAW_OTP_SECRET; estop OTP disabled");
+                    None
+                }
+            },
+            _ => {
+                warn!("security.require_otp_for_estop=true but ADACLAW_OTP_SECRET is unset");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let security_ctx = Arc::new(SecurityContext::new(
+        Arc::clone(&approval_manager),
+        Arc::clone(&estop),
+        Arc::clone(&rate_limiter),
+        audit_logger.clone(),
+        otp_provider.clone(),
+        Vec::new(),
+    ));
 
     // ── 3. 可观察性初始化（Phase 7） ──────────────────────────────────────────
 
@@ -198,16 +247,22 @@ pub async fn start_daemon() -> Result<()> {
         }
     };
 
-    // ── 5. Provider 池 ─────────────────────────────────────────────────────────
+    // ── 5. Provider 池（接入 ProviderOptions + ReliabilityChain 熔断重试）─────
     let mut providers: HashMap<String, Arc<dyn adaclaw_core::provider::Provider>> = HashMap::new();
 
     for (name, pcfg) in &config.providers {
         let key = pcfg.api_key.as_deref();
         let url = pcfg.base_url.as_deref();
-        match create_provider(name, key, url) {
+        let opts = ProviderOptions {
+            max_tokens: pcfg.max_tokens,
+            timeout_secs: (pcfg.timeout_secs > 0).then_some(pcfg.timeout_secs),
+        };
+        match create_provider_with_options(name, key, url, &opts) {
             Ok(p) => {
-                info!("Provider '{}' registered", name);
-                providers.insert(name.clone(), Arc::from(p));
+                let chain =
+                    ReliabilityChain::from_entries(vec![FallbackEntry::new(Arc::from(p), None)]);
+                info!(provider = %name, "Provider registered with ReliabilityChain");
+                providers.insert(name.clone(), Arc::new(chain));
             }
             Err(e) => {
                 warn!("Failed to create provider '{}': {}", name, e);
@@ -222,9 +277,16 @@ pub async fn start_daemon() -> Result<()> {
         let key = std::env::var("OPENAI_API_KEY")
             .or_else(|_| std::env::var("ADACLAW_OPENAI_API_KEY"))
             .ok();
-        if let Ok(p) = create_provider("openai", key.as_deref(), None) {
-            info!("Auto-detected OpenAI provider from env");
-            providers.insert("openai".to_string(), Arc::from(p));
+        if let Ok(p) = create_provider_with_options(
+            "openai",
+            key.as_deref(),
+            None,
+            &ProviderOptions::default(),
+        ) {
+            let chain =
+                ReliabilityChain::from_entries(vec![FallbackEntry::new(Arc::from(p), None)]);
+            info!("Auto-detected OpenAI provider from env (wrapped in ReliabilityChain)");
+            providers.insert("openai".to_string(), Arc::new(chain));
         }
     }
 
@@ -329,13 +391,10 @@ pub async fn start_daemon() -> Result<()> {
 
         match AgentInstance::new(agent_id, agent_cfg, provider) {
             Ok(instance) => {
-                // 注入记忆后端：memory_store / memory_recall / memory_forget 工具
-                // 通过 with_memory() 将 Arc<dyn Memory> 传入 AgentInstance，
-                // build_tools() 调用时会将其透传给三个 memory 工具。
                 let instance = instance
                     .with_memory(Arc::clone(&memory))
-                    // 注入 SessionStore：对话历史持久化 + 进程重启后自动恢复
-                    .with_session_store(Arc::clone(&session_store));
+                    .with_session_store(Arc::clone(&session_store))
+                    .with_security(Arc::clone(&security_ctx));
                 info!(
                     agent_id = %agent_id,
                     model = %agent_cfg.model,
@@ -359,7 +418,8 @@ pub async fn start_daemon() -> Result<()> {
             if let Ok(inst) = AgentInstance::new("assistant", &cfg, provider) {
                 registry.insert(
                     inst.with_memory(Arc::clone(&memory))
-                        .with_session_store(Arc::clone(&session_store)),
+                        .with_session_store(Arc::clone(&session_store))
+                        .with_security(Arc::clone(&security_ctx)),
                 );
             }
         }
@@ -391,13 +451,82 @@ pub async fn start_daemon() -> Result<()> {
     ));
     let agent_router = Arc::new(AgentRouter::new(config.routing.clone()));
 
-    // P0-3: 注入 Bearer token（配置为 None 时放行所有请求，并打印警告）
-    adaclaw_server::set_bearer_token(config.gateway.bearer_token.clone());
+    let cancel = CancellationToken::new();
 
-    // P0-4: 注入消息总线，使 POST /v1/chat 端点可与 Agent 通信
-    adaclaw_server::set_chat_bus(inbound_tx_for_gw, outbound_tx_for_gw);
+    // Build Gateway `AppState` (Bearer auth, fail-closed on non-loopback, Estop, OTP, OpenAI /v1/models)
+    let gateway_addr: SocketAddr =
+        config.gateway.bind.parse().map_err(|e| {
+            anyhow::anyhow!("Invalid gateway.bind '{}': {}", config.gateway.bind, e)
+        })?;
 
-    info!("Gateway: Bearer token auth and chat bus configured");
+    let is_loopback = gateway_addr.ip().is_loopback();
+    let has_tunnel = !config.tunnel.provider.is_empty() && config.tunnel.provider != "none";
+    if !is_loopback
+        && !has_tunnel
+        && config
+            .gateway
+            .bearer_token
+            .as_deref()
+            .unwrap_or("")
+            .is_empty()
+    {
+        warn!(
+            bind = %gateway_addr,
+            "Gateway bound to non-loopback without bearer_token — strict fail-closed auth enabled (use pairing code below)"
+        );
+    }
+
+    let model_infos: Vec<ModelInfo> = registry
+        .list_agents()
+        .into_iter()
+        .filter_map(|id| {
+            let inst = registry.get(id)?;
+            Some(ModelInfo {
+                id: inst.agent_id.clone(),
+                provider: inst.provider.name().to_string(),
+                underlying_model: inst.model.clone(),
+            })
+        })
+        .collect();
+
+    let server_state = AppState {
+        bearer_token: Arc::new(std::sync::RwLock::new(
+            config
+                .gateway
+                .bearer_token
+                .clone()
+                .filter(|t| !t.trim().is_empty()),
+        )),
+        require_auth_strict: !is_loopback,
+        inbound_tx: Some(inbound_tx_for_gw),
+        outbound_tx: Some(outbound_tx_for_gw),
+        estop: Some(Arc::clone(&estop)),
+        otp: otp_provider.clone(),
+        shutdown_cancel: cancel.clone(),
+        cors_enabled: config.gateway.cors_enabled,
+        models: Arc::new(model_infos),
+        ..Default::default()
+    };
+
+    if config
+        .gateway
+        .bearer_token
+        .as_deref()
+        .unwrap_or("")
+        .is_empty()
+    {
+        let code = server_state
+            .pairing
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .generate_new();
+        info!(
+            pairing_code = %code,
+            "Gateway pairing code generated (POST to /v1/pair/exchange to obtain a Bearer token)"
+        );
+    }
+
+    info!("Gateway AppState configured (OpenAI /v1/chat/completions + /v1/models enabled)");
 
     // ── 8. 渠道管理器 ──────────────────────────────────────────────────────────
     let mut channel_manager = ChannelManager::new();
@@ -605,7 +734,7 @@ pub async fn start_daemon() -> Result<()> {
                         .extra
                         .get("webhook_port")
                         .and_then(|s| s.parse().ok())
-                        .unwrap_or(9005);
+                        .unwrap_or(9006);
                     let path = ch_cfg
                         .extra
                         .get("webhook_path")
@@ -641,29 +770,17 @@ pub async fn start_daemon() -> Result<()> {
         }
     }
 
-    // ── 取消令牌 ────────────────────────────────────────────────────────────────
-    let cancel = CancellationToken::new();
-
     // ── 9. Gateway HTTP 服务器 ──────────────────────────────────────────────────
-    let gateway_addr: SocketAddr = config
-        .gateway
-        .bind
-        .parse()
-        .unwrap_or_else(|_| "127.0.0.1:8080".parse().unwrap());
-    let cancel_gw = cancel.clone();
+    let server_state_gw = server_state.clone();
     tokio::spawn(async move {
-        tokio::select! {
-            res = start_server(gateway_addr) => {
-                if let Err(e) = res {
-                    error!("Gateway error: {}", e);
-                }
-            }
-            _ = cancel_gw.cancelled() => {
-                info!("Gateway shutting down");
-            }
+        if let Err(e) = start_server_with_state(gateway_addr, server_state_gw, None).await {
+            error!("Gateway error: {}", e);
         }
     });
-    info!("Gateway listening on http://{}", gateway_addr);
+    info!(
+        "Gateway listening on http://{} (OpenAI API: http://{}/v1/chat/completions)",
+        gateway_addr, gateway_addr
+    );
     if config.observability.backend == "prometheus" {
         info!("Metrics available at http://{}/metrics", gateway_addr);
     }
@@ -672,15 +789,18 @@ pub async fn start_daemon() -> Result<()> {
     let outbound_rx = bus.subscribe_outbound();
     let bus_dyn: Arc<dyn MessageBus> = Arc::clone(&bus) as Arc<dyn MessageBus>;
     let cancel_ch = cancel.clone();
+    let channel_manager = Arc::new(channel_manager);
+    let cm_run = Arc::clone(&channel_manager);
     tokio::spawn(async move {
         tokio::select! {
-            res = channel_manager.start_all(bus_dyn, outbound_rx) => {
+            res = cm_run.start_all(bus_dyn, outbound_rx) => {
                 if let Err(e) = res {
                     error!("Channel manager error: {}", e);
                 }
             }
             _ = cancel_ch.cancelled() => {
                 info!("Channels shutting down");
+                let _ = cm_run.stop_all().await;
             }
         }
     });
@@ -764,6 +884,7 @@ pub async fn start_daemon() -> Result<()> {
     let cancel_agent = cancel.clone();
     let observer_clone = Arc::clone(&observer);
     let tracer_clone = runtime_tracer.clone();
+    let server_state_agent = server_state.clone();
     tokio::spawn(agent_dispatch_loop(
         inbound_rx,
         bus,
@@ -775,8 +896,9 @@ pub async fn start_daemon() -> Result<()> {
         observer_clone,
         tracer_clone,
         Arc::clone(&mcp_tools),
-        Arc::clone(&memory), // P0-1 + P0-2 Fix: 传入记忆后端
-        state_manager,       // StateManager：追踪最近活跃渠道
+        Arc::clone(&memory),
+        state_manager,
+        server_state_agent,
         cancel_agent,
     ));
 
@@ -785,19 +907,50 @@ pub async fn start_daemon() -> Result<()> {
         config.security.autonomy_level
     );
 
-    // ── 12. 等待 Ctrl-C → 优雅关闭 ────────────────────────────────────────────
-    tokio::signal::ctrl_c()
-        .await
-        .expect("Failed to listen for ctrl_c");
-    info!("Shutting down gracefully...");
+    // ── 12. 等待 Ctrl-C 或 HTTP /v1/stop shutdown 信号 → 优雅关闭 ─────────────
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {
+            info!("Ctrl-C received — shutting down gracefully...");
+        }
+        _ = cancel.cancelled() => {
+            info!("Shutdown signal received via gateway — shutting down gracefully...");
+        }
+    }
 
-    // Flush observer
     observer.flush();
-
     cancel.cancel();
+    let _ = channel_manager.stop_all().await;
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     info!("Daemon stopped.");
     Ok(())
+}
+
+/// Helper to surface early rejections (estop, rate-limit, missing agent) cleanly
+/// across all three transports: SSE `stream_id`, per-request `request_id` oneshot,
+/// or channel `OutboundMessage`.
+fn send_rejection_reply(
+    bus: &Arc<AppMessageBus>,
+    server_state: &AppState,
+    msg: &InboundMessage,
+    text: String,
+) {
+    if let Some(sid) = msg.metadata.get("stream_id").and_then(|v| v.as_str()) {
+        server_state.push_stream(sid, StreamItem::Error(text));
+        return;
+    }
+    if let Some(rid) = msg.metadata.get("request_id").and_then(|v| v.as_str())
+        && server_state.resolve_reply(rid, Err(text.clone()))
+    {
+        return;
+    }
+    let out = OutboundMessage {
+        id: Uuid::new_v4(),
+        target_channel: msg.channel.clone(),
+        target_session_id: msg.session_id.clone(),
+        content: MessageContent::Text(text),
+        reply_to: Some(msg.id),
+    };
+    let _ = bus.send_outbound(out);
 }
 
 // ── Agent 调度循环 ────────────────────────────────────────────────────────────
@@ -814,42 +967,36 @@ async fn agent_dispatch_loop(
     observer: Arc<dyn observability::Observer>,
     tracer: Option<Arc<crate::observability::RuntimeTracer>>,
     mcp_tools: Arc<Vec<adaclaw_tools::mcp::McpTool>>,
-    memory: Arc<dyn Memory>,  // P0-1 + P0-2: 持久记忆后端
-    state: Arc<StateManager>, // StateManager：追踪最近活跃渠道（对标 picoclaw pkg/state）
+    memory: Arc<dyn Memory>,
+    state: Arc<StateManager>,
+    server_state: AppState,
     cancel: CancellationToken,
 ) {
     loop {
         tokio::select! {
             Some(msg) = inbound_rx.recv() => {
-                // ── 特殊处理：system channel ──────────────────────────────────
                 if msg.channel == "system" {
                     handle_system_message(msg, &bus);
                     continue;
                 }
 
-                // ── StateManager 更新：记录最近活跃渠道 ──────────────────────
-                // 跳过内部渠道（heartbeat sender / system:* 前缀）
-                // 供 Heartbeat 在 target_channel 未配置时动态回传结果
                 if msg.sender_id != "heartbeat"
                     && !msg.channel.starts_with("system:")
                     && msg.channel != "system"
+                    && msg.channel != "gateway"
+                    && msg.channel != "openai_api"
                 {
                     state.update_last_active(&msg.channel, &msg.session_id);
                 }
 
-                // ── Observe inbound message ───────────────────────────────────
                 observer.record_event(&ObserverEvent::ChannelMessage {
                     channel: msg.channel.clone(),
                     direction: "inbound".to_string(),
                 });
 
-                // ── 1. Estop 检查 ─────────────────────────────────────────────
+                // ── 1. Estop KillAll check (signals SSE/HTTP callers cleanly!) ──
                 if estop.is_killed() {
-                    warn!(
-                        sender = %msg.sender_id,
-                        channel = %msg.channel,
-                        "Message rejected: KillAll estop is active"
-                    );
+                    warn!(sender = %msg.sender_id, channel = %msg.channel, "Message rejected: KillAll estop active");
                     if let Some(ref logger) = audit_logger {
                         logger.log(adaclaw_security::audit::AuditEvent::new(
                             AuditKind::UnauthorizedAccess {
@@ -859,27 +1006,18 @@ async fn agent_dispatch_loop(
                             }
                         ));
                     }
-                    let out = OutboundMessage {
-                        id: Uuid::new_v4(),
-                        target_channel: msg.channel.clone(),
-                        target_session_id: msg.session_id.clone(),
-                        content: MessageContent::Text(
-                            "🚨 Emergency stop is active. All operations are suspended.".to_string()
-                        ),
-                        reply_to: Some(msg.id),
-                    };
-                    let _ = bus.send_outbound(out);
+                    send_rejection_reply(
+                        &bus,
+                        &server_state,
+                        &msg,
+                        "🚨 Emergency stop is active. All operations are suspended.".to_string(),
+                    );
                     continue;
                 }
 
-                // ── 2. 速率限制检查 ───────────────────────────────────────────
+                // ── 2. Rate limit check ───────────────────────────────────────
                 if let Err(reason) = rate_limiter.check_message(&msg.sender_id, &msg.channel) {
-                    warn!(
-                        sender = %msg.sender_id,
-                        channel = %msg.channel,
-                        reason = %reason,
-                        "Message rejected: rate limit exceeded"
-                    );
+                    warn!(sender = %msg.sender_id, channel = %msg.channel, reason = %reason, "Rate limit exceeded");
                     if let Some(ref logger) = audit_logger {
                         logger.log_rate_limit(&msg.sender_id, &msg.channel, "per_user");
                     }
@@ -887,18 +1025,11 @@ async fn agent_dispatch_loop(
                         component: "ratelimit".to_string(),
                         message: reason.clone(),
                     });
-                    let out = OutboundMessage {
-                        id: Uuid::new_v4(),
-                        target_channel: msg.channel.clone(),
-                        target_session_id: msg.session_id.clone(),
-                        content: MessageContent::Text(reason),
-                        reply_to: Some(msg.id),
-                    };
-                    let _ = bus.send_outbound(out);
+                    send_rejection_reply(&bus, &server_state, &msg, reason);
                     continue;
                 }
 
-                // ── 3. 审计：消息接收 ─────────────────────────────────────────
+                // ── 3. Audit inbound message ──────────────────────────────────
                 if let Some(ref logger) = audit_logger {
                     let preview = match &msg.content {
                         MessageContent::Text(t) => t.chars().take(100).collect::<String>(),
@@ -909,10 +1040,6 @@ async fn agent_dispatch_loop(
                     logger.log_message(&msg.channel, &msg.sender_id, &preview);
                 }
 
-                // ── 提取文本 + 图片 ────────────────────────────────────────────
-                // Text → the prompt. Images arrive either as a MessageContent::Image
-                // (Telegram/CLI, raw bytes) or as a metadata["images"] base64 array
-                // (HTTP /v1/chat, possibly several). Audio/File aren't wired yet.
                 let text = match &msg.content {
                     MessageContent::Text(t) => t.clone(),
                     MessageContent::Image(_) => msg
@@ -932,16 +1059,25 @@ async fn agent_dispatch_loop(
                     }
                 };
                 let raw_images = collect_inbound_images(&msg.content, &msg.metadata);
-                // When present (HTTP /v1/chat/stream), deltas are streamed to this
-                // id via the server's stream registry instead of one OutboundMessage.
                 let stream_id = msg
                     .metadata
                     .get("stream_id")
                     .and_then(|v| v.as_str())
                     .map(str::to_string);
+                let request_id = msg
+                    .metadata
+                    .get("request_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
 
-                // ── 路由到目标 Agent ──────────────────────────────────────────
-                let agent_id = router.route_or(&msg, registry.default_agent_id());
+                // Honor explicit `metadata["agent"]` (from /v1/chat & /v1/chat/completions) before routing rules.
+                let agent_id = msg
+                    .metadata
+                    .get("agent")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| router.route_or(&msg, registry.default_agent_id()));
 
                 let instance = match registry.get(&agent_id) {
                     Some(i) => i,
@@ -951,23 +1087,26 @@ async fn agent_dispatch_loop(
                             Some(i) => i,
                             None => {
                                 error!("No agents available to handle message");
+                                send_rejection_reply(
+                                    &bus,
+                                    &server_state,
+                                    &msg,
+                                    "No AI agent is configured on this server.".to_string(),
+                                );
                                 continue;
                             }
                         }
                     }
                 };
 
-                // ── Vision 门控 ────────────────────────────────────────────────
-                // 只有声明 vision 能力的 provider 才会收到图片；否则保留文本并
-                // 追加一句说明，避免用户发了图却得到沉默。
+                // Model-level vision gating
                 let mut text = text;
                 let images: Vec<adaclaw_core::provider::ImageData> = if raw_images.is_empty() {
                     Vec::new()
-                } else if instance.provider.supports_vision() {
+                } else if instance.supports_vision() {
                     raw_images
                 } else {
-                    let note = "(An image was attached, but the current model cannot \
-                                process images.)";
+                    let note = "(An image was attached, but the current model cannot process images.)";
                     if text.is_empty() {
                         text = note.to_string();
                     } else {
@@ -977,43 +1116,56 @@ async fn agent_dispatch_loop(
                     Vec::new()
                 };
 
-                // ── 构建工具列表：基础工具 + MCP 工具 + 可选 DelegateTool ────
+                // Build tool list: built-ins + ALLOWLIST-FILTERED MCP tools + optional DelegateTool
                 let mut tools = instance.build_tools();
-
-                // Phase 10: 注入 MCP 工具（透明包装，与原生工具同等对待）
-                for mcp_tool in mcp_tools.iter() {
-                    tools.push(Box::new(mcp_tool.clone()));
-                }
+                tools.extend(instance.filter_mcp_tools(&mcp_tools));
 
                 if instance.can_delegate() {
-                    tools.push(Box::new(DelegateTool::new(
-                        instance.agent_id.clone(),
-                        Arc::clone(&registry),
-                        Arc::clone(&bus),
-                    )));
+                    tools.push(Box::new(
+                        DelegateTool::new(
+                            instance.agent_id.clone(),
+                            Arc::clone(&registry),
+                            Arc::clone(&bus),
+                        )
+                        .with_mcp_tools(Arc::clone(&mcp_tools)),
+                    ));
                 }
 
-                // ── 组装系统提示（身份 + 工具协议 + 工具目录 + 技能 + extra）──
-                // 必须在 tools 列表最终确定（含 MCP 工具与 DelegateTool）之后调用，
-                // 这样工具目录才完整。否则模型不知道有哪些工具、如何调用。
                 let system_prompt = instance.build_system_prompt(&tools);
 
-                // ── 提取执行参数 ──────────────────────────────────────────────
+                // Optional per-request overrides from OpenAI API metadata
+                let req_opts = RequestOptions {
+                    max_tokens: msg
+                        .metadata
+                        .get("max_tokens")
+                        .and_then(|v| v.as_u64())
+                        .map(|n| n as u32),
+                    reasoning_effort: msg
+                        .metadata
+                        .get("reasoning_effort")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string),
+                    enable_prompt_cache: true,
+                    ..Default::default()
+                };
+
                 let provider = Arc::clone(&instance.provider);
+                let provider_name = provider.name().to_string();
                 let model = instance.model.clone();
                 let temperature = instance.temperature;
                 let max_iterations = instance.max_iterations;
                 let agent_id_owned = instance.agent_id.clone();
                 let session_id = msg.session_id.clone();
+                let sender_id = msg.sender_id.clone();
                 let target_channel = msg.channel.clone();
                 let reply_to = Some(msg.id);
                 let bus_ref = Arc::clone(&bus);
-                let estop_ref = Arc::clone(&estop);
                 let audit_ref = audit_logger.clone();
                 let observer_ref = Arc::clone(&observer);
                 let tracer_ref = tracer.clone();
+                let server_state_task = server_state.clone();
+                let turn_cancel = cancel.child_token();
 
-                // ── 审计：Agent 启动 ──────────────────────────────────────────
                 if let Some(ref logger) = audit_logger {
                     logger.log(
                         adaclaw_security::audit::AuditEvent::new(
@@ -1025,86 +1177,88 @@ async fn agent_dispatch_loop(
                     );
                 }
 
-                // ── Observe agent turn start ──────────────────────────────────
                 observer.record_event(&ObserverEvent::AgentTurn {
                     agent_id: agent_id_owned.clone(),
-                    provider: instance.provider.name().to_string(),
+                    provider: provider_name.clone(),
                     model: model.clone(),
                 });
 
-                // ── P0-1 Fix: 获取持久 engine（含对话历史 + 记忆后端）────────
-                // - 首次调用（新 session）→ 创建新 engine，附加 memory
-                // - 后续调用（已有 session）→ 返回同一 engine，历史完整保留
-                // - AsyncMutex 保证同一 session 内消息串行处理
                 let engine_arc = instance.get_or_create_engine(&session_id, Some(Arc::clone(&memory)));
-
-                // ── spawn：每条消息独立任务 ────────────────────────────────────
                 let turn_start = std::time::Instant::now();
+
                 tokio::spawn(async move {
-                    // Check estop again before running
-                    if estop_ref.is_tool_frozen() {
-                        let out = OutboundMessage {
-                            id: Uuid::new_v4(),
-                            target_channel: target_channel.clone(),
-                            target_session_id: session_id,
-                            content: MessageContent::Text(
-                                "⚠️ Tools are currently frozen (estop active).".to_string(),
-                            ),
-                            reply_to,
-                        };
-                        let _ = bus_ref.send_outbound(out);
-                        return;
+                    // Link client SSE disconnect token -> turn_cancel so dropping an SSE
+                    // client immediately cancels the in-flight LLM stream & tools!
+                    if let Some(ref sid) = stream_id
+                        && let Some(client_cancel) = server_state_task.stream_cancel_token(sid)
+                    {
+                        let tc = turn_cancel.clone();
+                        tokio::spawn(async move {
+                            client_cancel.cancelled().await;
+                            tc.cancel();
+                        });
                     }
 
-                    // P0-1: 锁定持久 engine（同一 session 串行化；跨轮次历史保留）
+                    let tool_ctx = ToolContext {
+                        cancel: turn_cancel.clone(),
+                        channel: target_channel.clone(),
+                        session_id: session_id.clone(),
+                        agent_id: agent_id_owned.clone(),
+                        sender_id,
+                    };
+
                     let engine = engine_arc.lock().await;
 
-                    // ── Streaming path (HTTP /v1/chat/stream) ────────────────────
-                    // Forward assistant text deltas to the SSE response via the
-                    // server's stream registry; no single OutboundMessage is sent.
+                    // ── Streaming path (/v1/chat/stream & /v1/chat/completions stream=true) ──
                     if let Some(sid) = stream_id {
-                        let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(64);
+                        let (tx, mut rx) = tokio::sync::mpsc::channel::<AgentStreamEvent>(64);
                         let sid_fwd = sid.clone();
+                        let state_fwd = server_state_task.clone();
                         let fwd = tokio::spawn(async move {
-                            while let Some(d) = rx.recv().await {
-                                adaclaw_server::routes::chat::push_stream(
-                                    &sid_fwd,
-                                    adaclaw_server::routes::chat::StreamItem::Delta(d),
-                                );
+                            while let Some(ev) = rx.recv().await {
+                                match ev {
+                                    AgentStreamEvent::TextDelta(d) => {
+                                        state_fwd.push_stream(&sid_fwd, StreamItem::Delta(d));
+                                    }
+                                    AgentStreamEvent::ReasoningDelta(r) => {
+                                        state_fwd.push_stream(&sid_fwd, StreamItem::ReasoningDelta(r));
+                                    }
+                                }
                             }
                         });
+
+                        let opts = TurnOptions {
+                            system: Some(system_prompt.as_str()),
+                            max_iterations: Some(max_iterations),
+                            images: &images,
+                            deltas: Some(&tx),
+                            tool_context: tool_ctx,
+                            request_options: req_opts,
+                        };
                         let r = engine
-                            .run_tool_loop_streaming(
-                                provider.as_ref(),
-                                &tools,
-                                &text,
-                                &model,
-                                temperature,
-                                Some(system_prompt.as_str()),
-                                Some(max_iterations),
-                                &images,
-                                tx,
-                            )
+                            .run_turn(provider.as_ref(), &tools, &text, &model, temperature, opts)
                             .await;
                         drop(engine);
-                        let _ = fwd.await; // drain remaining deltas
+                        drop(tx);
+                        let _ = fwd.await;
+
                         let success = r.is_ok();
                         match r {
-                            Ok(_) => adaclaw_server::routes::chat::push_stream(
-                                &sid,
-                                adaclaw_server::routes::chat::StreamItem::Done,
-                            ),
+                            Ok(turn_out) => {
+                                if let Some(u) = turn_out.usage {
+                                    server_state_task.push_stream(&sid, StreamItem::Usage(u));
+                                }
+                                server_state_task.push_stream(&sid, StreamItem::Done);
+                            }
                             Err(e) => {
                                 error!(agent = %agent_id_owned, error = %e, "Agent error (streaming)");
-                                adaclaw_server::routes::chat::push_stream(
-                                    &sid,
-                                    adaclaw_server::routes::chat::StreamItem::Error(e.to_string()),
-                                );
+                                server_state_task
+                                    .push_stream(&sid, StreamItem::Error(e.to_string()));
                             }
                         }
                         observer_ref.record_event(&ObserverEvent::AgentTurnEnd {
                             agent_id: agent_id_owned.clone(),
-                            provider: String::new(),
+                            provider: provider_name,
                             model: model.clone(),
                             duration: turn_start.elapsed(),
                             success,
@@ -1112,35 +1266,32 @@ async fn agent_dispatch_loop(
                         return;
                     }
 
+                    // ── Non-streaming path (channels + /v1/chat + /v1/chat/completions) ──
+                    let opts = TurnOptions {
+                        system: Some(system_prompt.as_str()),
+                        max_iterations: Some(max_iterations),
+                        images: &images,
+                        deltas: None,
+                        tool_context: tool_ctx,
+                        request_options: req_opts,
+                    };
                     let result = engine
-                        .run_tool_loop_with_options(
-                            provider.as_ref(),
-                            &tools,
-                            &text,
-                            &model,
-                            temperature,
-                            Some(system_prompt.as_str()),
-                            Some(max_iterations),
-                            &images,
-                            None,
-                        )
+                        .run_turn(provider.as_ref(), &tools, &text, &model, temperature, opts)
                         .await;
-                    drop(engine); // 显式释放锁，让其他 session 消息可继续处理
+                    drop(engine);
 
                     let duration = turn_start.elapsed();
 
                     match result {
-                        Ok(response) => {
-                            // Record success in observer
+                        Ok(turn_out) => {
                             observer_ref.record_event(&ObserverEvent::AgentTurnEnd {
                                 agent_id: agent_id_owned.clone(),
-                                provider: "".to_string(),
+                                provider: provider_name,
                                 model: model.clone(),
                                 duration,
                                 success: true,
                             });
 
-                            // Record in runtime tracer
                             if let Some(ref tracer) = tracer_ref {
                                 tracer.record_simple(
                                     "agent_turn_end",
@@ -1154,17 +1305,30 @@ async fn agent_dispatch_loop(
                                 );
                             }
 
-                            // Record outbound message
                             observer_ref.record_event(&ObserverEvent::ChannelMessage {
                                 channel: target_channel.clone(),
                                 direction: "outbound".to_string(),
                             });
 
+                            // Direct oneshot reply for HTTP /v1/chat & /v1/chat/completions
+                            if let Some(ref rid) = request_id
+                                && server_state_task.resolve_reply(
+                                    rid,
+                                    Ok(DirectReply {
+                                        content: turn_out.content.clone(),
+                                        reasoning_content: turn_out.reasoning_content.clone(),
+                                        usage: turn_out.usage,
+                                    }),
+                                )
+                            {
+                                return;
+                            }
+
                             let out = OutboundMessage {
                                 id: Uuid::new_v4(),
                                 target_channel,
                                 target_session_id: session_id,
-                                content: MessageContent::Text(response),
+                                content: MessageContent::Text(turn_out.content),
                                 reply_to,
                             };
                             if let Err(e) = bus_ref.send_outbound(out) {
@@ -1174,10 +1338,9 @@ async fn agent_dispatch_loop(
                         Err(e) => {
                             error!(agent = %agent_id_owned, error = %e, "Agent error");
 
-                            // Record failure in observer
                             observer_ref.record_event(&ObserverEvent::AgentTurnEnd {
                                 agent_id: agent_id_owned.clone(),
-                                provider: "".to_string(),
+                                provider: provider_name,
                                 model: model.clone(),
                                 duration,
                                 success: false,
@@ -1187,34 +1350,36 @@ async fn agent_dispatch_loop(
                                 message: e.to_string(),
                             });
 
-                    if let Some(ref logger) = audit_ref {
-                        logger.log(
-                            adaclaw_security::audit::AuditEvent::new(
-                                AuditKind::AgentError {
-                                    agent_id: agent_id_owned.clone(),
-                                    error: e.to_string(),
-                                }
-                            ).with_agent(&agent_id_owned)
-                        );
-                    }
+                            if let Some(ref logger) = audit_ref {
+                                logger.log(
+                                    adaclaw_security::audit::AuditEvent::new(
+                                        AuditKind::AgentError {
+                                            agent_id: agent_id_owned.clone(),
+                                            error: e.to_string(),
+                                        }
+                                    ).with_agent(&agent_id_owned)
+                                );
+                            }
 
-                    // Phase 14-P3-3: Always respond to approved senders — no silent failures.
-                    // Moltis CLAUDE.md: "Always respond to approved senders — no silent failures."
-                    // When the agent loop errors, send a clear message so the user knows
-                    // what happened instead of receiving no response at all.
-                    let error_out = OutboundMessage {
-                        id: Uuid::new_v4(),
-                        target_channel,
-                        target_session_id: session_id,
-                        content: MessageContent::Text(
-                            "⚠️ AI service temporarily unavailable. Please try again later.".to_string()
-                        ),
-                        reply_to,
-                    };
-                    if let Err(send_err) = bus_ref.send_outbound(error_out) {
-                        warn!(error = %send_err, "Failed to send agent error response to user");
-                    }
-                }
+                            if let Some(ref rid) = request_id
+                                && server_state_task.resolve_reply(rid, Err(e.to_string()))
+                            {
+                                return;
+                            }
+
+                            let error_out = OutboundMessage {
+                                id: Uuid::new_v4(),
+                                target_channel,
+                                target_session_id: session_id,
+                                content: MessageContent::Text(
+                                    "⚠️ AI service temporarily unavailable. Please try again later.".to_string()
+                                ),
+                                reply_to,
+                            };
+                            if let Err(send_err) = bus_ref.send_outbound(error_out) {
+                                warn!(error = %send_err, "Failed to send agent error response to user");
+                            }
+                        }
                     }
                 });
             }

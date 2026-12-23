@@ -1,18 +1,19 @@
-//! `DelegateTool` — 异步 Agent 间任务委托工具
+//! `DelegateTool` — Secure sync/async multi-agent task delegation.
 //!
-//! 允许主 Agent 将子任务交给另一个专业 Agent 异步处理。
-//!
-//! # 设计要点
-//!
-//! - **异步非阻塞**：`execute()` 立即返回"已接受"，子 Agent 在后台 `tokio::spawn` 中运行
-//! - **防递归**：子 Agent 的工具列表中**不**注入 `DelegateTool`，由调用方（run.rs）保证
-//! - **权限校验**：调用前通过 `AgentRegistry::can_delegate()` 检查允许名单
-//! - **结果回传**：子 Agent 完成后通过 `channel = "system"` 的 `InboundMessage` 注入 Bus，
-//!   daemon 主循环检测到后将结果路由回原始渠道
-//! - **超时保护**：子 Agent 默认 300 s 超时，防止无限阻塞
+//! Security & correctness upgrades:
+//! - Binds `origin_channel` and `origin_session` from trusted [`ToolContext`]
+//!   (removed from LLM parameters — eliminates cross-session spoofing AND fixes
+//!   non-CLI replies silently dropping to `cli:default`).
+//! - Calls `target.build_system_prompt(&sub_tools)` so delegated sub-agents
+//!   receive their `IDENTITY.md`, progressive skills, and non-native tool catalog.
+//! - Supports `mode: "sync"` (returns sub-agent result inline as `ToolResult`)
+//!   and `mode: "async"` (spawns background task, propagates parent `CancellationToken`,
+//!   and routes final answer back to the bound origin channel/session).
+//! - Attaches `target.memory`, `target.security`, and filtered MCP tools.
 
 use adaclaw_core::channel::{InboundMessage, MessageContent};
-use adaclaw_core::tool::{Tool, ToolResult, ToolSpec};
+use adaclaw_core::tool::{Tool, ToolAnnotations, ToolContext, ToolResult};
+use adaclaw_tools::mcp::McpTool;
 use anyhow::Result;
 use async_trait::async_trait;
 use serde_json::{Value, json};
@@ -21,36 +22,21 @@ use std::sync::Arc;
 use tracing::{info, warn};
 use uuid::Uuid;
 
-use crate::agents::engine::AgentEngine;
+use crate::agents::engine::{AgentEngine, TurnOptions};
 use crate::agents::registry::AgentRegistry;
 use crate::bus::queue::AppMessageBus;
 
-/// 子 Agent 任务默认超时时长（秒）。
 const DEFAULT_DELEGATE_TIMEOUT_SECS: u64 = 300;
 
-// ── DelegateTool ──────────────────────────────────────────────────────────────
-
-/// 工具：将任务异步委托给另一个专业 Agent。
-///
-/// 该工具由 daemon dispatch loop 在运行时注入，**不**在 `AgentInstance` 构造时存入
-/// `ToolRegistry`，以防止子 Agent 递归使用。
 pub struct DelegateTool {
-    /// 调用此工具的父 Agent ID（用于权限校验）。
     parent_agent_id: String,
-    /// Agent 注册表（只读共享引用）。
     registry: Arc<AgentRegistry>,
-    /// 消息总线（用于将子 Agent 结果注入回 Bus）。
     bus: Arc<AppMessageBus>,
-    /// 子 Agent 超时秒数。
+    mcp_tools: Arc<Vec<McpTool>>,
     timeout_secs: u64,
 }
 
 impl DelegateTool {
-    /// 创建 `DelegateTool`。
-    ///
-    /// - `parent_agent_id`：调用方 Agent 的 ID，用于 `can_delegate()` 权限检查。
-    /// - `registry`：`Arc<AgentRegistry>` 共享引用，用于查找目标 Agent。
-    /// - `bus`：`Arc<AppMessageBus>`，子 Agent 结果通过 `send_inbound_bypass()` 注入。
     pub fn new(
         parent_agent_id: String,
         registry: Arc<AgentRegistry>,
@@ -60,11 +46,16 @@ impl DelegateTool {
             parent_agent_id,
             registry,
             bus,
+            mcp_tools: Arc::new(Vec::new()),
             timeout_secs: DEFAULT_DELEGATE_TIMEOUT_SECS,
         }
     }
 
-    /// 设置子 Agent 超时时长（builder 模式）。
+    pub fn with_mcp_tools(mut self, mcp_tools: Arc<Vec<McpTool>>) -> Self {
+        self.mcp_tools = mcp_tools;
+        self
+    }
+
     pub fn with_timeout_secs(mut self, secs: u64) -> Self {
         self.timeout_secs = secs;
         self
@@ -78,10 +69,18 @@ impl Tool for DelegateTool {
     }
 
     fn description(&self) -> &str {
-        "Delegate a task to another specialist agent asynchronously. \
-         The sub-agent runs in the background; its result is delivered \
-         back to the conversation automatically. Use this when the task \
-         requires a different expertise (e.g. delegate coding tasks to 'coder')."
+        "Delegate a self-contained task to an authorized specialist agent. \
+         Use `mode=\"sync\"` (default) to wait and receive the sub-agent's result directly \
+         in this turn, or `mode=\"async\"` to run it in the background."
+    }
+
+    fn annotations(&self) -> ToolAnnotations {
+        ToolAnnotations {
+            read_only: false,
+            destructive: false,
+            concurrency_safe: true,
+            open_world: true,
+        }
     }
 
     fn parameters_schema(&self) -> Value {
@@ -97,31 +96,25 @@ impl Tool for DelegateTool {
                     "type": "string",
                     "description": "Complete, self-contained task description for the sub-agent"
                 },
-                "origin_channel": {
+                "mode": {
                     "type": "string",
-                    "description": "Original channel to deliver results back to (auto-filled)"
-                },
-                "origin_session": {
-                    "type": "string",
-                    "description": "Original session ID for result delivery (auto-filled)"
+                    "enum": ["sync", "async"],
+                    "default": "sync",
+                    "description": "'sync' waits for the sub-agent and returns its result directly; 'async' runs in the background."
                 }
             }
         })
     }
 
-    fn spec(&self) -> ToolSpec {
-        ToolSpec {
-            name: self.name().to_string(),
-            description: self.description().to_string(),
-            parameters: self.parameters_schema(),
-        }
+    async fn execute(&self, args: Value) -> Result<ToolResult> {
+        self.execute_with_context(args, &ToolContext::default())
+            .await
     }
 
-    async fn execute(&self, args: Value) -> Result<ToolResult> {
-        // ── 1. 解析参数 ────────────────────────────────────────────────────────
+    async fn execute_with_context(&self, args: Value, ctx: &ToolContext) -> Result<ToolResult> {
         let target_id = match args.get("agent").and_then(|v| v.as_str()) {
-            Some(id) => id.to_string(),
-            None => {
+            Some(id) if !id.is_empty() => id.to_string(),
+            _ => {
                 return Ok(ToolResult {
                     success: false,
                     output: String::new(),
@@ -131,8 +124,8 @@ impl Tool for DelegateTool {
         };
 
         let task = match args.get("task").and_then(|v| v.as_str()) {
-            Some(t) => t.to_string(),
-            None => {
+            Some(t) if !t.is_empty() => t.to_string(),
+            _ => {
                 return Ok(ToolResult {
                     success: false,
                     output: String::new(),
@@ -141,19 +134,24 @@ impl Tool for DelegateTool {
             }
         };
 
-        let origin_channel = args
-            .get("origin_channel")
+        let mode = args
+            .get("mode")
             .and_then(|v| v.as_str())
-            .unwrap_or("cli")
-            .to_string();
+            .unwrap_or("sync")
+            .to_ascii_lowercase();
 
-        let origin_session = args
-            .get("origin_session")
-            .and_then(|v| v.as_str())
-            .unwrap_or("default")
-            .to_string();
+        // Bind origin strictly from trusted ToolContext (never from LLM arguments).
+        let origin_channel = if ctx.channel.is_empty() {
+            "cli".to_string()
+        } else {
+            ctx.channel.clone()
+        };
+        let origin_session = if ctx.session_id.is_empty() {
+            "default".to_string()
+        } else {
+            ctx.session_id.clone()
+        };
 
-        // ── 2. 权限校验 ────────────────────────────────────────────────────────
         if !self
             .registry
             .can_delegate(&self.parent_agent_id, &target_id)
@@ -169,109 +167,179 @@ impl Tool for DelegateTool {
             });
         }
 
-        // ── 3. 获取目标 Agent 信息 ─────────────────────────────────────────────
-        let target = match self.registry.get(&target_id) {
-            Some(t) => t,
-            None => {
-                return Ok(ToolResult {
-                    success: false,
-                    output: String::new(),
-                    error: Some(format!(
-                        "Target agent '{}' not found in registry",
-                        target_id
-                    )),
-                });
-            }
+        let Some(target) = self.registry.get(&target_id) else {
+            return Ok(ToolResult {
+                success: false,
+                output: String::new(),
+                error: Some(format!(
+                    "Target agent '{}' not found in registry",
+                    target_id
+                )),
+            });
         };
 
-        // 提取子 Agent 所需信息（不持有 AgentInstance 的引用跨 await 点）
-        //
-        // 注意：子 Agent 的工具列表中**不**注入 DelegateTool（防递归）
-        let sub_tools = target.build_tools();
+        // Build sub-agent tools (built-in + allowed MCP tools, NO DelegateTool to prevent recursion)
+        let mut sub_tools = target.build_tools();
+        sub_tools.extend(target.filter_mcp_tools(&self.mcp_tools));
+
+        // Full system prompt (IDENTITY.md + progressive skills + tool catalog + system_extra)
+        let system_prompt = target.build_system_prompt(&sub_tools);
         let provider = Arc::clone(&target.provider);
         let model = target.model.clone();
         let temperature = target.temperature;
         let max_iterations = target.max_iterations;
-        let system_extra = target.system_extra.clone();
-        let target_id_clone = target_id.clone();
-
-        let bus = Arc::clone(&self.bus);
-        let task_id = Uuid::new_v4().to_string();
+        let memory = target.memory.clone();
+        let security = target.security.clone();
         let timeout_secs = self.timeout_secs;
+        let task_id = Uuid::new_v4().to_string();
+        let cancel = ctx.cancel.child_token();
+
+        let sub_ctx = ToolContext {
+            cancel: cancel.clone(),
+            channel: origin_channel.clone(),
+            session_id: format!("sub:{}:{}", target_id, task_id),
+            agent_id: target_id.clone(),
+            sender_id: ctx.sender_id.clone(),
+        };
 
         info!(
             parent = %self.parent_agent_id,
             target = %target_id,
-            task_preview = %task.chars().take(100).collect::<String>(),
+            mode = %mode,
             task_id = %task_id,
-            "Spawning sub-agent task"
+            "Delegating task to sub-agent"
         );
 
-        // ── 4. 后台 spawn 子 Agent（非阻塞，立即返回） ───────────────────────
-        tokio::spawn(async move {
-            let engine = AgentEngine::new();
+        let build_engine = move || {
+            let mut engine = AgentEngine::new();
+            if let Some(mem) = memory {
+                engine = engine.with_memory(mem, format!("sub:{}:{}", target_id, task_id));
+            }
+            if let Some(sec) = security {
+                engine = engine.with_security(sec);
+            }
+            engine
+        };
 
-            let result = tokio::time::timeout(
+        // ── Synchronous delegation: await and return result inline ───────────
+        if mode == "sync" {
+            let engine = build_engine();
+            let opts = TurnOptions {
+                system: if system_prompt.is_empty() {
+                    None
+                } else {
+                    Some(system_prompt.as_str())
+                },
+                max_iterations: Some(max_iterations),
+                images: &[],
+                deltas: None,
+                tool_context: sub_ctx,
+                request_options: Default::default(),
+            };
+
+            let res = tokio::time::timeout(
                 std::time::Duration::from_secs(timeout_secs),
-                engine.run_tool_loop_with_options(
+                engine.run_turn(
                     provider.as_ref(),
                     &sub_tools,
                     &task,
                     &model,
                     temperature,
-                    system_extra.as_deref(),
-                    Some(max_iterations),
-                    &[],
-                    None,
+                    opts,
+                ),
+            )
+            .await;
+
+            return match res {
+                Ok(Ok(turn_out)) => Ok(ToolResult {
+                    success: true,
+                    output: turn_out.content,
+                    error: None,
+                }),
+                Ok(Err(e)) => Ok(ToolResult {
+                    success: false,
+                    output: String::new(),
+                    error: Some(format!("Sub-agent '{}' failed: {}", target.agent_id, e)),
+                }),
+                Err(_) => {
+                    cancel.cancel();
+                    Ok(ToolResult {
+                        success: false,
+                        output: String::new(),
+                        error: Some(format!(
+                            "Sub-agent '{}' timed out after {}s",
+                            target.agent_id, timeout_secs
+                        )),
+                    })
+                }
+            };
+        }
+
+        // ── Asynchronous delegation: run in background & deliver via bus ─────
+        let bus = Arc::clone(&self.bus);
+        let target_id_bg = target.agent_id.clone();
+        let task_id_bg = Uuid::new_v4().to_string();
+
+        tokio::spawn(async move {
+            let engine = build_engine();
+            let opts = TurnOptions {
+                system: if system_prompt.is_empty() {
+                    None
+                } else {
+                    Some(system_prompt.as_str())
+                },
+                max_iterations: Some(max_iterations),
+                images: &[],
+                deltas: None,
+                tool_context: sub_ctx,
+                request_options: Default::default(),
+            };
+
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(timeout_secs),
+                engine.run_turn(
+                    provider.as_ref(),
+                    &sub_tools,
+                    &task,
+                    &model,
+                    temperature,
+                    opts,
                 ),
             )
             .await;
 
             let reply_text = match result {
-                Ok(Ok(resp)) => {
-                    info!(target = %target_id_clone, task_id = %task_id, "Sub-agent task completed");
-                    format!("[Sub-agent '{}' 完成]:\n{}", target_id_clone, resp)
+                Ok(Ok(turn_out)) => {
+                    info!(target = %target_id_bg, task_id = %task_id_bg, "Async sub-agent completed");
+                    format!("[Sub-agent '{}' 完成]:\n{}", target_id_bg, turn_out.content)
                 }
                 Ok(Err(e)) => {
-                    warn!(target = %target_id_clone, error = %e, "Sub-agent task failed");
-                    format!("[Sub-agent '{}' 失败]: {}", target_id_clone, e)
+                    warn!(target = %target_id_bg, error = %e, "Async sub-agent failed");
+                    format!("[Sub-agent '{}' 失败]: {}", target_id_bg, e)
                 }
                 Err(_) => {
-                    warn!(
-                        target = %target_id_clone,
-                        timeout_secs,
-                        "Sub-agent task timed out"
-                    );
+                    cancel.cancel();
+                    warn!(target = %target_id_bg, timeout_secs, "Async sub-agent timed out");
                     format!(
                         "[Sub-agent '{}' 超时]: 任务执行超过 {} 秒",
-                        target_id_clone, timeout_secs
+                        target_id_bg, timeout_secs
                     )
                 }
             };
 
-            // ── 5. 通过 "system" channel 将结果注入 Bus，绕过白名单 ──────────
-            //
-            // session_id 格式: "origin_channel\x1Eorigin_session"（使用 RS 分隔符，避免冒号歧义）
-            // 也在 metadata 中单独存储，供 daemon 优先使用
             let system_msg = InboundMessage {
                 id: Uuid::new_v4(),
                 channel: "system".to_string(),
                 session_id: format!("{}\x1E{}", origin_channel, origin_session),
-                sender_id: format!("agent:{}", target_id_clone),
-                sender_name: format!("Agent:{}", target_id_clone),
+                sender_id: format!("agent:{}", target_id_bg),
+                sender_name: format!("Agent:{}", target_id_bg),
                 content: MessageContent::Text(reply_text),
                 reply_to: None,
                 metadata: {
                     let mut m = HashMap::new();
-                    m.insert("task_id".to_string(), serde_json::Value::String(task_id));
-                    m.insert(
-                        "origin_channel".to_string(),
-                        serde_json::Value::String(origin_channel),
-                    );
-                    m.insert(
-                        "origin_session".to_string(),
-                        serde_json::Value::String(origin_session),
-                    );
+                    m.insert("task_id".to_string(), Value::String(task_id_bg));
+                    m.insert("origin_channel".to_string(), Value::String(origin_channel));
+                    m.insert("origin_session".to_string(), Value::String(origin_session));
                     m
                 },
             };
@@ -281,49 +349,36 @@ impl Tool for DelegateTool {
             }
         });
 
-        // ── 6. 立即返回"已接受"，不等待子 Agent 完成 ─────────────────────────
         Ok(ToolResult {
             success: true,
             output: format!(
-                "任务已委托给 Agent '{}'。结果将自动回传到当前对话。",
-                target_id
+                "任务已异步委托给 Agent '{}'。结果将自动回传到当前对话。",
+                target.agent_id
             ),
             error: None,
         })
     }
 }
 
-// ── 单元测试 ──────────────────────────────────────────────────────────────────
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn test_delegate_tool_name() {
+    fn test_delegate_schema_hides_origin_routing_from_llm() {
         let registry = Arc::new(AgentRegistry::new("assistant"));
-        // We need an AppMessageBus for construction; since we can't easily mock it
-        // in unit tests without a running tokio, just test the non-async parts.
-        // Full integration tested via daemon startup.
-        let _ = registry; // suppress warning
-    }
-
-    #[test]
-    fn test_delegate_schema_has_required_fields() {
-        use adaclaw_core::tool::Tool;
-        // Create a minimal registry for the test
-        let registry = Arc::new(AgentRegistry::new("assistant"));
-        use tokio::sync::{broadcast, mpsc};
-        let (tx, _) = mpsc::channel(1);
-        let (btx, _) = broadcast::channel(1);
+        let (tx, _) = tokio::sync::mpsc::channel(1);
+        let (btx, _) = tokio::sync::broadcast::channel(1);
         let bus = Arc::new(AppMessageBus::new(tx, btx, vec![]));
         let tool = DelegateTool::new("assistant".to_string(), registry, bus);
 
         let schema = tool.parameters_schema();
-        let required = schema.get("required").and_then(|r| r.as_array());
-        assert!(required.is_some());
-        let req = required.unwrap();
-        assert!(req.iter().any(|v| v.as_str() == Some("agent")));
-        assert!(req.iter().any(|v| v.as_str() == Some("task")));
+        let props = schema["properties"].as_object().unwrap();
+        assert!(props.contains_key("agent"));
+        assert!(props.contains_key("task"));
+        assert!(props.contains_key("mode"));
+        // Security: origin_channel / origin_session MUST NOT be LLM-controllable!
+        assert!(!props.contains_key("origin_channel"));
+        assert!(!props.contains_key("origin_session"));
     }
 }

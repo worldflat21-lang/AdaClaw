@@ -97,7 +97,8 @@ fn validate_agents(cfg: &Config, errors: &mut Vec<ValidationError>) {
         }
 
         // temperature must be in [0.0, 2.0] — range accepted by all major providers
-        if agent.temperature < 0.0 || agent.temperature > 2.0 {
+        // Handles NaN safely too (`!(0.0..=2.0).contains(&t)` catches NaN).
+        if !(0.0..=2.0).contains(&agent.temperature) {
             errors.push(ValidationError {
                 field: format!("{prefix}.temperature"),
                 message: format!("must be between 0.0 and 2.0, got {}", agent.temperature),
@@ -213,6 +214,7 @@ fn validate_channels(cfg: &Config, errors: &mut Vec<ValidationError>) {
         "dingtalk",
         "feishu",
         "wechat_work",
+        "wecom",
         "webhook",
         "whatsapp",
         "email",
@@ -262,24 +264,20 @@ fn validate_channels(cfg: &Config, errors: &mut Vec<ValidationError>) {
                 }
             }
 
-            "discord" => {
-                if ch.token.is_none() {
-                    errors.push(ValidationError {
-                        field: format!("{prefix}.token"),
-                        message: "Discord channel requires a bot token \
-                                  (starts with \"Bot \")."
-                            .to_string(),
-                    });
-                }
+            "discord" if ch.token.is_none() => {
+                errors.push(ValidationError {
+                    field: format!("{prefix}.token"),
+                    message: "Discord channel requires a bot token \
+                              (starts with \"Bot \")."
+                        .to_string(),
+                });
             }
 
-            "slack" => {
-                if ch.token.is_none() {
-                    errors.push(ValidationError {
-                        field: format!("{prefix}.token"),
-                        message: "Slack channel requires a bot token (xoxb-...).".to_string(),
-                    });
-                }
+            "slack" if ch.token.is_none() => {
+                errors.push(ValidationError {
+                    field: format!("{prefix}.token"),
+                    message: "Slack channel requires a bot token (xoxb-...).".to_string(),
+                });
             }
 
             "feishu" => {
@@ -305,7 +303,7 @@ fn validate_channels(cfg: &Config, errors: &mut Vec<ValidationError>) {
                 }
             }
 
-            "wechat_work" => {
+            "wechat_work" | "wecom" => {
                 if ch.token.is_none() {
                     errors.push(ValidationError {
                         field: format!("{prefix}.token"),
@@ -327,16 +325,14 @@ fn validate_channels(cfg: &Config, errors: &mut Vec<ValidationError>) {
                 }
             }
 
-            "whatsapp" => {
+            "whatsapp" if ch.token.is_none() => {
                 // token field holds the Graph API access token
-                if ch.token.is_none() {
-                    errors.push(ValidationError {
-                        field: format!("{prefix}.token"),
-                        message: "WhatsApp channel requires `token` \
-                                  (Meta Graph API access token, starts with \"EAA...\")."
-                            .to_string(),
-                    });
-                }
+                errors.push(ValidationError {
+                    field: format!("{prefix}.token"),
+                    message: "WhatsApp channel requires `token` \
+                              (Meta Graph API access token, starts with \"EAA...\")."
+                        .to_string(),
+                });
             }
 
             // "cli", "dingtalk", "webhook", "email", "matrix" — no mandatory top-level fields
@@ -438,6 +434,7 @@ impl OrDefaultStr for String {
 // ── Tests ──────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
+#[allow(unsafe_code)]
 mod tests {
     use super::*;
     use crate::config::schema::{AgentConfig, ChannelConfig, RoutingRule};

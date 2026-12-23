@@ -59,16 +59,15 @@ impl Config {
     /// `tracing::warn!` messages so they surface in daemon logs without
     /// interrupting the startup sequence.
     pub fn load_from_file(path: &str) -> anyhow::Result<Self> {
-        let text = std::fs::read_to_string(path)
+        let raw_text = std::fs::read_to_string(path)
             .map_err(|e| anyhow::anyhow!("Cannot read config file '{}': {}", path, e))?;
 
+        let text = expand_env_placeholders(&raw_text);
+
         let raw: Config = toml::from_str(&text).map_err(|e| {
-            // Enrich the toml error with the file path so users can find it fast
             anyhow::anyhow!("Config file '{}' has a TOML syntax error:\n  {}", path, e)
         })?;
 
-        // Run forward migrations.  On error (future version) we propagate
-        // immediately — there is nothing safe we can do.
         let (mut cfg, notes) = super::migration::migrate(raw)?;
         for note in &notes {
             tracing::warn!("[config migration] {}", note);
@@ -78,15 +77,36 @@ impl Config {
         Ok(cfg)
     }
 
-    /// Load config from `config.toml` in the current directory (best-effort).
-    ///
-    /// Falls back to a default config on any error (missing file, parse
-    /// failures, etc.).  For production use prefer [`load_from_file`] so
-    /// errors are visible.
+    /// Fail-fast loader for daemon startup:
+    /// - If `path` exists: parses, migrates, expands `${ENV_VAR}`, applies env overrides,
+    ///   and runs semantic validation — returning `Err` on any error.
+    /// - If `path` does not exist: falls back to `Config::default()` + env overrides.
+    pub fn load_strict(path: &str) -> anyhow::Result<Self> {
+        if !std::path::Path::new(path).exists() {
+            tracing::warn!(
+                path,
+                "Config file not found — starting with defaults + environment variables"
+            );
+            return Ok(Self::default().with_env());
+        }
+        let cfg = Self::load_from_file(path)?;
+        let errors = cfg.validate();
+        if !errors.is_empty() {
+            let mut msg = format!("Configuration '{}' failed validation:\n", path);
+            for e in &errors {
+                msg.push_str(&format!("  • {}: {}\n", e.field, e.message));
+            }
+            anyhow::bail!(msg);
+        }
+        Ok(cfg)
+    }
+
+    /// Best-effort loader for non-daemon helper commands.
     pub fn load() -> Self {
-        Self::load_from_file("config.toml")
-            .unwrap_or_default()
-            .with_env()
+        match Self::load_from_file("config.toml") {
+            Ok(cfg) => cfg,
+            Err(_) => Self::default().with_env(),
+        }
     }
 
     /// Run semantic validation and return all field-level errors found.
@@ -911,7 +931,21 @@ impl Default for GatewayConfig {
     }
 }
 
+/// Expand `${ENV_VAR}` placeholders in raw TOML text using current process
+/// environment variables. Unset variables are left intact so validation or
+/// downstream diagnostics can report them clearly.
+fn expand_env_placeholders(input: &str) -> String {
+    let re =
+        regex::Regex::new(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}").expect("valid env placeholder regex");
+    re.replace_all(input, |caps: &regex::Captures| {
+        let name = &caps[1];
+        std::env::var(name).unwrap_or_else(|_| caps[0].to_string())
+    })
+    .into_owned()
+}
+
 #[cfg(test)]
+#[allow(unsafe_code)]
 mod env_tests {
     use super::*;
 

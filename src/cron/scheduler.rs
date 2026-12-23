@@ -233,9 +233,14 @@ impl HeartbeatScheduler {
                             kind = "quick",
                             "Dispatching heartbeat task"
                         );
-                        if let Err(e) =
-                            Self::dispatch_task(&bus, &task.description, &channel, &session_id)
-                                .await
+                        if let Err(e) = Self::dispatch_task(
+                            &bus,
+                            spawn_bus.as_ref(),
+                            &task.description,
+                            &channel,
+                            &session_id,
+                        )
+                        .await
                         {
                             warn!(
                                 task = %task.description,
@@ -270,6 +275,7 @@ impl HeartbeatScheduler {
                                 );
                                 if let Err(e) = Self::dispatch_task(
                                     &bus,
+                                    spawn_bus.as_ref(),
                                     &task.description,
                                     &channel,
                                     &session_id,
@@ -305,6 +311,7 @@ impl HeartbeatScheduler {
     /// - `session_id` — 会话 ID（如 `"telegram:123456789"`），决定回复给哪个用户
     async fn dispatch_task(
         bus: &Arc<dyn MessageBus>,
+        spawn_bus: Option<&Arc<AppMessageBus>>,
         task: &str,
         channel: &str,
         session_id: &str,
@@ -327,7 +334,12 @@ impl HeartbeatScheduler {
             },
         };
 
-        bus.send_inbound(msg).await?;
+        // Bypass user allowlist for internal heartbeat tasks when AppMessageBus is available.
+        if let Some(app_bus) = spawn_bus {
+            app_bus.send_inbound_bypass(msg).await?;
+        } else {
+            bus.send_inbound(msg).await?;
+        }
         Ok(())
     }
 }

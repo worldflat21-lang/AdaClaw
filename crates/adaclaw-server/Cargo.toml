@@ -11,19 +11,26 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
-adaclaw-core = { path = "../adaclaw-core", version = "0.1.0" }
-adaclaw-security = { path = "../adaclaw-security", version = "0.1.0" }
+adaclaw-core = { path = "../adaclaw-core", version = "0.1.2" }
+adaclaw-security = { path = "../adaclaw-security", version = "0.1.2" }
 axum = "0.7"
 tokio = { version = "1.36", features = ["full"] }
 tokio-stream = "0.1"
+tokio-util = "0.7"
+futures-util = "0.3"
+tower-http = { version = "0.6", features = ["cors", "trace", "limit"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-uuid = { version = "1.7", features = ["v4", "serde"] }
+uuid = { version = "1.8", features = ["v4", "serde"] }
 tracing = "0.1"
 anyhow = "1.0"
 rand = "0.8"
+subtle = "2"
 
-# ── WhatsApp 路由签名验证 ──────────────────────────────────────────────────────
+# WhatsApp webhook signature verification
 hmac = "0.12.1"
 sha2 = "0.10.9"
 hex = "0.4.3"
+
+[dev-dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }

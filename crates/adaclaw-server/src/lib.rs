@@ -2,7 +2,7 @@ pub mod middleware;
 pub mod pairing;
 pub mod routes;
 pub mod server;
+pub mod state;
 
-pub use middleware::set_bearer_token;
-pub use routes::chat::set_chat_bus;
-pub use server::start_server;
+pub use server::{build_router_with_state, start_server, start_server_with_state};
+pub use state::{AppState, DirectReply, ModelInfo, StreamItem};

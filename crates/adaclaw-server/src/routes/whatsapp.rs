@@ -48,11 +48,17 @@ pub struct WhatsAppRouteState {
 }
 
 impl WhatsAppRouteState {
-    /// 验证 X-Hub-Signature-256 HMAC 签名
+    /// 验证 X-Hub-Signature-256 HMAC 签名（fail-closed + 常量时间比较）
     fn verify_signature(&self, headers: &HeaderMap, body: &str) -> bool {
         let secret = match &self.app_secret {
-            Some(s) => s,
-            None => return true,
+            Some(s) if !s.is_empty() => s,
+            _ => {
+                warn!(
+                    route = "whatsapp",
+                    "app_secret not configured — rejecting webhook (fail-closed)"
+                );
+                return false;
+            }
         };
 
         let received = headers
@@ -69,24 +75,14 @@ impl WhatsAppRouteState {
         mac.update(body.as_bytes());
         let expected = format!("sha256={}", hex::encode(mac.finalize().into_bytes()));
 
-        // 常量时间比较
-        let a = expected.as_bytes();
-        let b = received.as_bytes();
-        if a.len() != b.len() {
-            return false;
-        }
-        let mut diff = 0u8;
-        for (x, y) in a.iter().zip(b.iter()) {
-            diff |= x ^ y;
-        }
-        diff == 0
+        crate::middleware::ct_eq(expected.as_bytes(), received.as_bytes())
     }
 
     fn is_allowed(&self, sender: &str) -> bool {
         if self.allow_from.is_empty() {
-            return true;
+            return false;
         }
-        self.allow_from.iter().any(|a| a == sender)
+        self.allow_from.iter().any(|a| a == "*" || a == sender)
     }
 }
 
@@ -113,7 +109,9 @@ pub async fn whatsapp_verify(
     let token = params.hub_verify_token.as_deref().unwrap_or("");
     let challenge = params.hub_challenge.as_deref().unwrap_or("");
 
-    if mode == "subscribe" && token == state.verify_token {
+    if mode == "subscribe"
+        && crate::middleware::ct_eq(token.as_bytes(), state.verify_token.as_bytes())
+    {
         info!(route = "whatsapp", "Webhook verification successful");
         (StatusCode::OK, challenge.to_string())
     } else {

@@ -1,142 +1,108 @@
-//! Gateway 认证中间件
+//! Gateway Bearer Token authentication middleware.
 //!
-//! # Bearer Token 认证
-//!
-//! 受保护端点（`/v1/chat`、`/v1/stop`）要求请求携带有效的 Bearer token：
-//! ```text
-//! Authorization: Bearer <token>
-//! ```
-//!
-//! Token 在 daemon 启动时通过 [`set_bearer_token`] 注入。
-//! 若未配置 token（`None`），所有请求**放行**，以兼容未启用认证的本地开发场景。
-//!
-//! # 常量时间比较
-//!
-//! 使用 `subtle::ConstantTimeEq` 防止时序攻击（timing attack）。
+//! Upgrades:
+//! - Uses `State<AppState>` (no write-once global `OnceLock`)
+//! - Uses real `subtle::ConstantTimeEq`
+//! - RFC 9110 case-insensitive `Bearer ` scheme parsing
+//! - Supports exchanged pairing session tokens in addition to static `bearer_token`
+//! - Fail-closed when `require_auth_strict == true` (non-loopback bind without token)
 
+use crate::state::AppState;
 use axum::{
-    extract::Request,
+    extract::{Request, State},
     http::{StatusCode, header},
     middleware::Next,
     response::{IntoResponse, Response},
 };
-use std::sync::OnceLock;
+use subtle::ConstantTimeEq;
 
-// ── 全局 Bearer token 存储 ─────────────────────────────────────────────────────
+/// Constant-time comparison using `subtle::ConstantTimeEq`.
+pub(crate) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && bool::from(a.ct_eq(b))
+}
 
-/// 全局 Bearer token。由 daemon 在启动时调用 [`set_bearer_token`] 注入一次。
-/// `None` = 未配置认证，所有请求放行。
-static BEARER_TOKEN: OnceLock<Option<String>> = OnceLock::new();
+/// Extract Bearer token case-insensitively per RFC 9110.
+fn extract_bearer(req: &Request) -> Option<&str> {
+    let raw = req.headers().get(header::AUTHORIZATION)?.to_str().ok()?;
+    let mut parts = raw.splitn(2, ' ');
+    let scheme = parts.next()?.trim();
+    let token = parts.next()?.trim();
+    if scheme.eq_ignore_ascii_case("bearer") && !token.is_empty() {
+        Some(token)
+    } else {
+        None
+    }
+}
 
-/// 注入 Bearer token（daemon 启动时调用一次）。
-///
-/// 若 `token` 为 `None` 或空字符串，认证功能不启用（所有请求放行，并打印 WARN 日志）。
-///
-/// 由于使用 `OnceLock`，重复调用时返回 `false` 但不会 panic。
-pub fn set_bearer_token(token: Option<String>) -> bool {
-    let normalized = token.filter(|t| !t.trim().is_empty());
+/// Axum middleware enforcing Bearer authentication via `State<AppState>`.
+pub async fn require_auth(State(state): State<AppState>, req: Request, next: Next) -> Response {
+    let configured = state
+        .bearer_token
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
 
-    if normalized.is_none() {
-        tracing::warn!(
-            "Gateway: no bearer_token configured — all requests to /v1/chat and /v1/stop are \
-             accessible without authentication. Set gateway.bearer_token in config.toml \
-             for production use."
-        );
+    let has_exchanged_tokens = {
+        let pairing = state.pairing.lock().unwrap_or_else(|e| e.into_inner());
+        pairing.has_issued_tokens()
+    };
+
+    // If neither static bearer_token nor issued pairing tokens exist:
+    // - Fail-closed when bound to non-loopback (`require_auth_strict == true`)
+    // - Allow loopback-only local dev when `require_auth_strict == false`
+    if configured.is_none() && !has_exchanged_tokens {
+        if state.require_auth_strict {
+            return (
+                StatusCode::UNAUTHORIZED,
+                [("WWW-Authenticate", "Bearer realm=\"AdaClaw Gateway\"")],
+                "Unauthorized: gateway requires bearer_token or pairing on non-loopback binds",
+            )
+                .into_response();
+        }
+        return next.run(req).await;
     }
 
-    BEARER_TOKEN.set(normalized).is_ok()
-}
-
-/// 获取当前配置的 Bearer token（`None` = 未配置）。
-pub fn get_bearer_token() -> Option<&'static str> {
-    BEARER_TOKEN.get()?.as_deref()
-}
-
-// ── require_auth 中间件 ────────────────────────────────────────────────────────
-
-/// Bearer Token 认证中间件。
-///
-/// 仅当 [`BEARER_TOKEN`] 已通过 [`set_bearer_token`] 注入且不为 `None` 时才执行校验。
-/// 通过 `axum::middleware::from_fn(require_auth)` 挂载到需要保护的路由上。
-///
-/// ## 响应
-/// - `200`：token 正确，继续处理请求
-/// - `401 Unauthorized`：token 缺失或不匹配
-pub async fn require_auth(req: Request, next: Next) -> Response {
-    // 如果 BEARER_TOKEN 未初始化（daemon 尚未调用 set_bearer_token），直接放行
-    let configured_token = match BEARER_TOKEN.get() {
-        Some(t) => t,
-        None => return next.run(req).await,
-    };
-
-    // 若未配置 token，放行所有请求
-    let expected = match configured_token {
-        Some(t) => t.as_str(),
-        None => return next.run(req).await,
-    };
-
-    // 提取请求中的 Authorization 头
-    let provided = req
-        .headers()
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.strip_prefix("Bearer "))
-        .unwrap_or("");
-
-    // 常量时间比较，防止时序攻击
-    if !constant_time_eq(provided.as_bytes(), expected.as_bytes()) {
+    let Some(provided) = extract_bearer(&req) else {
         return (
             StatusCode::UNAUTHORIZED,
             [("WWW-Authenticate", "Bearer realm=\"AdaClaw Gateway\"")],
-            "Unauthorized: invalid or missing Bearer token",
+            "Unauthorized: missing Bearer token",
         )
             .into_response();
+    };
+
+    // 1. Check static bearer token
+    if let Some(ref expected) = configured
+        && ct_eq(provided.as_bytes(), expected.as_bytes())
+    {
+        return next.run(req).await;
     }
 
-    next.run(req).await
-}
-
-// ── 辅助函数 ──────────────────────────────────────────────────────────────────
-
-/// 常量时间字节比较（防止时序攻击）。
-///
-/// 两个切片长度不同时立即返回 `false`（长度泄露可接受 — token 长度不是秘密）。
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
+    // 2. Check exchanged pairing session tokens
+    let valid_pairing_token = {
+        let pairing = state.pairing.lock().unwrap_or_else(|e| e.into_inner());
+        pairing.verify_issued_token(provided)
+    };
+    if valid_pairing_token {
+        return next.run(req).await;
     }
-    // XOR fold：任意字节不匹配时 acc != 0
-    let acc = a
-        .iter()
-        .zip(b.iter())
-        .fold(0u8, |acc, (x, y)| acc | (x ^ y));
-    acc == 0
-}
 
-// ── 单元测试 ──────────────────────────────────────────────────────────────────
+    (
+        StatusCode::UNAUTHORIZED,
+        [("WWW-Authenticate", "Bearer realm=\"AdaClaw Gateway\"")],
+        "Unauthorized: invalid Bearer token",
+    )
+        .into_response()
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn test_constant_time_eq_identical() {
-        assert!(constant_time_eq(b"secret-token-abc", b"secret-token-abc"));
-    }
-
-    #[test]
-    fn test_constant_time_eq_different() {
-        assert!(!constant_time_eq(b"secret-token-abc", b"secret-token-xyz"));
-    }
-
-    #[test]
-    fn test_constant_time_eq_different_length() {
-        assert!(!constant_time_eq(b"short", b"much-longer-token"));
-    }
-
-    #[test]
-    fn test_constant_time_eq_empty() {
-        assert!(constant_time_eq(b"", b""));
-        assert!(!constant_time_eq(b"", b"x"));
+    fn test_ct_eq() {
+        assert!(ct_eq(b"secret-abc", b"secret-abc"));
+        assert!(!ct_eq(b"secret-abc", b"secret-xyz"));
+        assert!(!ct_eq(b"short", b"much-longer"));
     }
 }

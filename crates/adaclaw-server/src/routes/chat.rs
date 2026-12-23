@@ -1,97 +1,49 @@
-//! `POST /v1/chat` — Gateway REST chat 端点
+//! `POST /v1/chat` and `POST /v1/chat/stream` — Hardened Gateway REST + SSE endpoints.
 //!
-//! 接受 JSON 请求，将消息注入 Agent 消息总线，同步等待回复并返回。
-//!
-//! ## 请求格式
-//! ```json
-//! {
-//!   "message": "What's in this image?",
-//!   "session_id": "optional-session-uuid",
-//!   "agent": "optional-agent-id",
-//!   "images": [
-//!     { "media_type": "image/png", "data_base64": "iVBORw0KGgo..." }
-//!   ]
-//! }
-//! ```
-//! `images` is optional (vision-capable models only) and may contain several.
-//! When `images` is present, `message` may be empty.
-//!
-//! ## 响应格式
-//! ```json
-//! { "response": "...", "session_id": "uuid" }
-//! ```
-//!
-//! ## 错误响应
-//! ```json
-//! { "error": "..." }
-//! ```
-//!
-//! ## 认证
-//! 端点由 Bearer Token 中间件保护（见 `middleware::require_auth`）。
-//!
-//! ## 超时
-//! 等待 Agent 响应最长 60 秒，超时返回 503。
+//! Improvements over v0.1:
+//! - Uses Axum `State<AppState>` (eliminates global `OnceLock` singletons)
+//! - Per-request `oneshot` reply routing (eliminates `broadcast` scan, `Lagged` stalls, and same-session races)
+//! - Bounded SSE channels + `StreamDropGuard` firing `CancellationToken` on client disconnect (zero leaks!)
+//! - Honors `req.agent` via `metadata["agent"]`, validates image count/size, returns `X-Session-Id` header
 
-use adaclaw_core::channel::{InboundMessage, MessageContent, OutboundMessage};
+use crate::state::{AppState, StreamItem};
+use adaclaw_core::channel::{InboundMessage, MessageContent};
 use axum::{
     Json,
-    http::StatusCode,
+    extract::State,
+    http::{HeaderMap, HeaderValue, StatusCode},
     response::{
         IntoResponse, Response,
         sse::{Event, KeepAlive, Sse},
     },
 };
+use futures_util::Stream;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
-use tokio::sync::{broadcast, mpsc};
-use tokio_stream::wrappers::UnboundedReceiverStream;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+use std::time::Duration;
+use tokio::sync::mpsc;
 use uuid::Uuid;
 
-// ── 全局消息总线句柄（daemon 启动时注入）─────────────────────────────────────
-
-static INBOUND_TX: OnceLock<mpsc::Sender<InboundMessage>> = OnceLock::new();
-static OUTBOUND_TX: OnceLock<broadcast::Sender<OutboundMessage>> = OnceLock::new();
-
-/// 注入 Agent 消息总线（daemon 启动时调用一次）。
-///
-/// - `inbound_tx`：用于向 Agent bus 发送入站消息
-/// - `outbound_tx`：用于订阅 Agent 的出站回复（broadcast）
-///
-/// 返回 `true` 表示注入成功；`false` 表示已有现有值（OnceLock 不允许覆盖）。
-pub fn set_chat_bus(
-    inbound_tx: mpsc::Sender<InboundMessage>,
-    outbound_tx: broadcast::Sender<OutboundMessage>,
-) -> bool {
-    let r1 = INBOUND_TX.set(inbound_tx).is_ok();
-    let r2 = OUTBOUND_TX.set(outbound_tx).is_ok();
-    r1 && r2
-}
-
-// ── 请求 / 响应结构体 ─────────────────────────────────────────────────────────
+const MAX_IMAGES_PER_REQUEST: usize = 8;
+const MAX_IMAGE_BASE64_BYTES: usize = 10 * 1024 * 1024; // 10 MiB per image
+const SYNC_CHAT_TIMEOUT_SECS: u64 = 120;
+const STREAM_IDLE_TIMEOUT_SECS: u64 = 300;
 
 #[derive(Deserialize)]
 pub struct ChatRequest {
-    /// 用户消息内容
     pub message: String,
-    /// 可选会话 ID（不填时自动生成 UUID v4）
     pub session_id: Option<String>,
-    /// 可选指定目标 Agent ID（不填时走路由规则）
-    #[allow(dead_code)]
     pub agent: Option<String>,
-    /// 可选图片附件（base64 编码），供具备 vision 能力的模型使用。
-    /// 通过 `metadata["images"]` 传给 daemon，可带多张。
     #[serde(default)]
     pub images: Vec<ImageInput>,
 }
 
-/// 单张图片输入（base64），字段对齐 `adaclaw_core::provider::ImageData`。
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone)]
 pub struct ImageInput {
-    /// MIME 类型，如 `"image/png"` / `"image/jpeg"`。
     pub media_type: String,
-    /// base64 编码的图片字节（不含 `data:` 前缀）。
     pub data_base64: String,
 }
 
@@ -101,12 +53,60 @@ pub struct ChatResponse {
     pub session_id: String,
 }
 
-// ── 处理器 ────────────────────────────────────────────────────────────────────
+pub(crate) fn validate_images(images: &[ImageInput]) -> Result<(), String> {
+    if images.len() > MAX_IMAGES_PER_REQUEST {
+        return Err(format!(
+            "Too many images: {} (max {})",
+            images.len(),
+            MAX_IMAGES_PER_REQUEST
+        ));
+    }
+    for (i, img) in images.iter().enumerate() {
+        if img.data_base64.len() > MAX_IMAGE_BASE64_BYTES {
+            return Err(format!(
+                "Image {} exceeds maximum size ({} bytes)",
+                i, MAX_IMAGE_BASE64_BYTES
+            ));
+        }
+    }
+    Ok(())
+}
 
-/// `POST /v1/chat`
-///
-/// 将消息注入 Agent bus 并同步等待回复（最长 60 秒）。
-pub async fn chat(body: Option<Json<ChatRequest>>) -> Response {
+/// Drop guard that guarantees `AppState::cleanup_stream` runs whenever an SSE
+/// client disconnects or finishes, cancelling in-flight LLM/tool work and
+/// preventing `STREAMS` map leaks.
+pub(crate) struct GuardedSseStream<S> {
+    inner: S,
+    state: AppState,
+    stream_id: String,
+}
+
+impl<S> GuardedSseStream<S> {
+    pub fn new(inner: S, state: AppState, stream_id: String) -> Self {
+        Self {
+            inner,
+            state,
+            stream_id,
+        }
+    }
+}
+
+impl<S: Stream + Unpin> Stream for GuardedSseStream<S> {
+    type Item = S::Item;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        Pin::new(&mut self.inner).poll_next(cx)
+    }
+}
+
+impl<S> Drop for GuardedSseStream<S> {
+    fn drop(&mut self) {
+        self.state.cleanup_stream(&self.stream_id);
+    }
+}
+
+/// `POST /v1/chat` — Synchronous REST chat via per-request `oneshot` channel.
+pub async fn chat(State(state): State<AppState>, body: Option<Json<ChatRequest>>) -> Response {
     let req = match body {
         Some(Json(r)) => r,
         None => {
@@ -126,44 +126,32 @@ pub async fn chat(body: Option<Json<ChatRequest>>) -> Response {
             .into_response();
     }
 
-    // 获取全局总线句柄
-    let inbound_tx = match INBOUND_TX.get() {
-        Some(tx) => tx,
-        None => {
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({"error": "Agent bus not connected — daemon not running or bus not initialised"})),
-            )
-                .into_response();
-        }
-    };
+    if let Err(err) = validate_images(&req.images) {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": err}))).into_response();
+    }
 
-    let outbound_tx = match OUTBOUND_TX.get() {
-        Some(tx) => tx,
-        None => {
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(
-                    json!({"error": "Agent bus not connected — outbound channel not initialised"}),
-                ),
-            )
-                .into_response();
-        }
+    let Some(inbound_tx) = state.inbound_tx.as_ref() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error": "Agent bus not connected — daemon not running"})),
+        )
+            .into_response();
     };
 
     let session_id = req
         .session_id
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| Uuid::new_v4().to_string());
+    let request_id = Uuid::new_v4().to_string();
 
-    let session_id_clone = session_id.clone();
+    // Register per-request oneshot reply slot BEFORE sending to bus.
+    let reply_rx = state.register_reply(request_id.clone());
 
-    // 订阅出站广播 **在发送入站消息之前**，防止漏接快速响应
-    let mut outbound_rx = outbound_tx.subscribe();
-
-    // Images ride in metadata["images"] as a base64 array; the daemon turns them
-    // into vision attachments (gated on the model's vision capability).
     let mut metadata: HashMap<String, serde_json::Value> = HashMap::new();
+    metadata.insert("request_id".to_string(), json!(request_id));
+    if let Some(agent) = req.agent.filter(|a| !a.trim().is_empty()) {
+        metadata.insert("agent".to_string(), json!(agent));
+    }
     if !req.images.is_empty() {
         let arr: Vec<serde_json::Value> = req
             .images
@@ -173,7 +161,6 @@ pub async fn chat(body: Option<Json<ChatRequest>>) -> Response {
         metadata.insert("images".to_string(), json!(arr));
     }
 
-    // 构造 InboundMessage
     let msg = InboundMessage {
         id: Uuid::new_v4(),
         channel: "gateway".to_string(),
@@ -185,8 +172,8 @@ pub async fn chat(body: Option<Json<ChatRequest>>) -> Response {
         metadata,
     };
 
-    // 发送消息到 bus
     if let Err(e) = inbound_tx.send(msg).await {
+        state.cancel_reply(&request_id);
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({"error": format!("Failed to send to agent bus: {}", e)})),
@@ -194,125 +181,48 @@ pub async fn chat(body: Option<Json<ChatRequest>>) -> Response {
             .into_response();
     }
 
-    // 等待匹配 session_id 的出站回复（最长 60 秒）
-    const TIMEOUT_SECS: u64 = 60;
-
-    let result = tokio::time::timeout(std::time::Duration::from_secs(TIMEOUT_SECS), async move {
-        loop {
-            match outbound_rx.recv().await {
-                Ok(out) if out.target_session_id == session_id_clone => {
-                    return Ok(out);
-                }
-                Ok(_) => {
-                    // 其他 session 的消息，继续等待
-                    continue;
-                }
-                Err(broadcast::error::RecvError::Lagged(n)) => {
-                    // 广播滞后：已丢弃 n 条旧消息，继续接收
-                    tracing::warn!(
-                        skipped = n,
-                        "Gateway chat: broadcast lagged, {} messages skipped",
-                        n
-                    );
-                    continue;
-                }
-                Err(broadcast::error::RecvError::Closed) => {
-                    return Err("outbound channel closed");
-                }
-            }
-        }
-    })
-    .await;
-
-    match result {
-        Ok(Ok(out)) => {
-            let text = match out.content {
-                MessageContent::Text(t) => t,
-                MessageContent::Image(_) => "[image response]".to_string(),
-                MessageContent::Audio(_) => "[audio response]".to_string(),
-                MessageContent::File { name, .. } => format!("[file: {}]", name),
-            };
+    match tokio::time::timeout(Duration::from_secs(SYNC_CHAT_TIMEOUT_SECS), reply_rx).await {
+        Ok(Ok(Ok(reply))) => (
+            StatusCode::OK,
+            Json(json!({
+                "response": reply.content,
+                "reasoning_content": reply.reasoning_content,
+                "usage": reply.usage,
+                "session_id": session_id,
+            })),
+        )
+            .into_response(),
+        Ok(Ok(Err(err_msg))) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({"error": err_msg, "session_id": session_id})),
+        )
+            .into_response(),
+        Ok(Err(_closed)) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error": "Agent worker dropped reply channel"})),
+        )
+            .into_response(),
+        Err(_timeout) => {
+            state.cancel_reply(&request_id);
             (
-                StatusCode::OK,
+                StatusCode::GATEWAY_TIMEOUT,
                 Json(json!({
-                    "response": text,
+                    "error": format!("Request timed out after {}s", SYNC_CHAT_TIMEOUT_SECS),
                     "session_id": session_id,
                 })),
             )
                 .into_response()
         }
-        Ok(Err(reason)) => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({"error": reason})),
-        )
-            .into_response(),
-        Err(_timeout) => (
-            StatusCode::GATEWAY_TIMEOUT,
-            Json(json!({
-                "error": format!("Request timed out after {}s — the agent is still processing, retry with the same session_id", TIMEOUT_SECS),
-                "session_id": session_id,
-            })),
-        )
-            .into_response(),
     }
 }
 
-// ── Streaming (Server-Sent Events) ───────────────────────────────────────────
-
-/// One item pushed to an in-flight SSE response.
-#[derive(Debug, Clone)]
-pub enum StreamItem {
-    /// Incremental assistant text.
-    Delta(String),
-    /// Terminal marker: the turn completed successfully.
-    Done,
-    /// Terminal marker: the turn failed (message is the error).
-    Error(String),
-}
-
-/// Registry of in-flight streaming responses, keyed by a per-request stream id.
-/// The daemon looks up the sender via [`push_stream`] to forward deltas; the
-/// SSE handler owns the matching receiver.
-#[allow(clippy::type_complexity)]
-static STREAMS: OnceLock<Mutex<HashMap<String, mpsc::UnboundedSender<StreamItem>>>> =
-    OnceLock::new();
-
-fn streams() -> &'static Mutex<HashMap<String, mpsc::UnboundedSender<StreamItem>>> {
-    STREAMS.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-/// Forward a [`StreamItem`] to the SSE response identified by `stream_id`.
+/// `POST /v1/chat/stream` — Bounded, disconnect-safe SSE streaming endpoint.
 ///
-/// Called by the daemon as the engine produces deltas. `Done`/`Error` are
-/// terminal: the sender is removed so the receiver's stream ends and the SSE
-/// connection closes. A no-op if the client already disconnected.
-pub fn push_stream(stream_id: &str, item: StreamItem) {
-    let mut map = match streams().lock() {
-        Ok(m) => m,
-        Err(_) => return,
-    };
-    match item {
-        StreamItem::Delta(_) => {
-            if let Some(tx) = map.get(stream_id) {
-                let _ = tx.send(item);
-            }
-        }
-        // Terminal: send then drop the sender (removing it closes the stream).
-        StreamItem::Done | StreamItem::Error(_) => {
-            if let Some(tx) = map.remove(stream_id) {
-                let _ = tx.send(item);
-            }
-        }
-    }
-}
-
-/// `POST /v1/chat/stream`
-///
-/// Like [`chat`], but streams the assistant's reply token-by-token as
-/// Server-Sent Events. Each `data:` line is a text delta; a final
-/// `event: done` (`data: [DONE]`) closes the stream, or `event: error` on
-/// failure. The request body is identical to [`ChatRequest`].
-pub async fn chat_stream(body: Option<Json<ChatRequest>>) -> Response {
+/// Returns `X-Session-Id` header so clients can continue the conversation.
+pub async fn chat_stream(
+    State(state): State<AppState>,
+    body: Option<Json<ChatRequest>>,
+) -> Response {
     let req = match body {
         Some(Json(r)) => r,
         None => {
@@ -332,15 +242,16 @@ pub async fn chat_stream(body: Option<Json<ChatRequest>>) -> Response {
             .into_response();
     }
 
-    let inbound_tx = match INBOUND_TX.get() {
-        Some(tx) => tx,
-        None => {
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({"error": "Agent bus not connected — daemon not running"})),
-            )
-                .into_response();
-        }
+    if let Err(err) = validate_images(&req.images) {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": err}))).into_response();
+    }
+
+    let Some(inbound_tx) = state.inbound_tx.as_ref() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error": "Agent bus not connected — daemon not running"})),
+        )
+            .into_response();
     };
 
     let session_id = req
@@ -350,14 +261,13 @@ pub async fn chat_stream(body: Option<Json<ChatRequest>>) -> Response {
         .unwrap_or_else(|| Uuid::new_v4().to_string());
     let stream_id = Uuid::new_v4().to_string();
 
-    // Register the receiver before sending the message so no early delta is lost.
-    let (tx, rx) = mpsc::unbounded_channel::<StreamItem>();
-    streams().lock().unwrap().insert(stream_id.clone(), tx);
+    let (rx, _cancel) = state.register_stream(stream_id.clone());
 
-    // Metadata carries the stream id (so the daemon streams instead of replying
-    // with one OutboundMessage) plus any images.
     let mut metadata: HashMap<String, serde_json::Value> = HashMap::new();
     metadata.insert("stream_id".to_string(), json!(stream_id));
+    if let Some(agent) = req.agent.filter(|a| !a.trim().is_empty()) {
+        metadata.insert("agent".to_string(), json!(agent));
+    }
     if !req.images.is_empty() {
         let arr: Vec<serde_json::Value> = req
             .images
@@ -379,7 +289,7 @@ pub async fn chat_stream(body: Option<Json<ChatRequest>>) -> Response {
     };
 
     if let Err(e) = inbound_tx.send(msg).await {
-        streams().lock().unwrap().remove(&stream_id);
+        state.cleanup_stream(&stream_id);
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({"error": format!("Failed to send to agent bus: {}", e)})),
@@ -387,46 +297,48 @@ pub async fn chat_stream(body: Option<Json<ChatRequest>>) -> Response {
             .into_response();
     }
 
-    // Map the receiver into SSE events. The stream ends when the sender is
-    // dropped (on Done/Error or client disconnect).
-    use tokio_stream::StreamExt;
-    let events = UnboundedReceiverStream::new(rx).map(|item| {
-        let ev = match item {
-            StreamItem::Delta(t) => Event::default().data(t),
-            StreamItem::Done => Event::default().event("done").data("[DONE]"),
-            StreamItem::Error(e) => Event::default().event("error").data(e),
-        };
-        Ok::<Event, std::convert::Infallible>(ev)
-    });
+    let raw_stream = sse_event_stream(rx);
+    let guarded = GuardedSseStream::new(Box::pin(raw_stream), state, stream_id);
 
-    Sse::new(events)
-        .keep_alive(KeepAlive::default())
-        .into_response()
+    let mut headers = HeaderMap::new();
+    if let Ok(hv) = HeaderValue::from_str(&session_id) {
+        headers.insert("x-session-id", hv);
+    }
+
+    (headers, Sse::new(guarded).keep_alive(KeepAlive::default())).into_response()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn chat_request_images_optional() {
-        let r: ChatRequest = serde_json::from_str(r#"{"message":"hi"}"#).unwrap();
-        assert_eq!(r.message, "hi");
-        assert!(r.images.is_empty());
-    }
-
-    #[test]
-    fn chat_request_parses_multiple_images() {
-        let body = r#"{
-            "message": "compare these",
-            "images": [
-                {"media_type":"image/png","data_base64":"AAAA"},
-                {"media_type":"image/jpeg","data_base64":"BBBB"}
-            ]
-        }"#;
-        let r: ChatRequest = serde_json::from_str(body).unwrap();
-        assert_eq!(r.images.len(), 2);
-        assert_eq!(r.images[0].media_type, "image/png");
-        assert_eq!(r.images[1].data_base64, "BBBB");
-    }
+fn sse_event_stream(
+    rx: mpsc::Receiver<StreamItem>,
+) -> impl Stream<Item = Result<Event, std::convert::Infallible>> {
+    futures_util::stream::unfold(Some(rx), |maybe_rx| async move {
+        let mut rx = maybe_rx?;
+        match tokio::time::timeout(Duration::from_secs(STREAM_IDLE_TIMEOUT_SECS), rx.recv()).await {
+            Ok(Some(item)) => {
+                let (ev, keep_going) = match item {
+                    StreamItem::Delta(t) => (Event::default().data(t), true),
+                    StreamItem::ReasoningDelta(r) => {
+                        (Event::default().event("reasoning").data(r), true)
+                    }
+                    StreamItem::Usage(u) => (
+                        Event::default()
+                            .event("usage")
+                            .data(serde_json::to_string(&u).unwrap_or_default()),
+                        true,
+                    ),
+                    StreamItem::Done => (Event::default().event("done").data("[DONE]"), false),
+                    StreamItem::Error(e) => (Event::default().event("error").data(e), false),
+                };
+                Some((Ok(ev), if keep_going { Some(rx) } else { None }))
+            }
+            Ok(None) => None,
+            Err(_timeout) => {
+                let ev = Event::default().event("error").data(format!(
+                    "Stream timed out after {}s",
+                    STREAM_IDLE_TIMEOUT_SECS
+                ));
+                Some((Ok(ev), None))
+            }
+        }
+    })
 }

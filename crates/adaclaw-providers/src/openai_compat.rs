@@ -1,29 +1,7 @@
 //! Table-driven OpenAI-compatible provider.
-//!
-//! All providers that speak the OpenAI Chat Completions protocol share a single
-//! implementation ([`OpenAiCompatProvider`]).  The only per-provider knowledge
-//! lives in a static [`OpenAiCompatDef`] record — adding a new vendor requires
-//! **one entry in `COMPAT_DEFS`** and nothing else.
-//!
-//! # Provider table
-//!
-//! Current entries (in priority / preference order):
-//!
-//! | name        | vendor                  | API key env var       |
-//! |-------------|-------------------------|-----------------------|
-//! | deepseek    | DeepSeek                | DEEPSEEK_API_KEY      |
-//! | groq        | Groq                    | GROQ_API_KEY          |
-//! | openrouter  | OpenRouter (gateway)    | OPENROUTER_API_KEY    |
-//! | gemini      | Google Gemini           | GEMINI_API_KEY        |
-//! | mistral     | Mistral AI              | MISTRAL_API_KEY       |
-//! | xai         | xAI (Grok)              | XAI_API_KEY           |
-//! | qwen        | Alibaba DashScope/Qwen  | DASHSCOPE_API_KEY     |
-//! | glm         | Zhipu AI / Z.AI (GLM)  | ZAI_API_KEY           |
-//! | moonshot    | Moonshot AI (Kimi)      | MOONSHOT_API_KEY      |
-//! | minimax     | MiniMax                 | MINIMAX_API_KEY       |
 
 use adaclaw_core::provider::{
-    ChatMessage, ChatRequest, ChatResponse, Provider, ProviderCapabilities,
+    ChatMessage, ChatRequest, ChatResponse, ChatStream, Provider, ProviderCapabilities,
 };
 use adaclaw_core::tool::ToolSpec;
 use anyhow::Result;
@@ -32,32 +10,24 @@ use reqwest::Client;
 use secrecy::{ExposeSecret, Secret};
 use serde_json::Value;
 
+use crate::capabilities::resolve_model_capabilities;
+use crate::client::{build_http_client, parse_retry_after};
 use crate::error::ProviderError;
-use crate::registry::ProviderSpec;
+use crate::registry::{ProviderOptions, ProviderSpec};
 
-// ── Per-provider static metadata ────────────────────────────────────────────
-
-/// Static definition for a single OpenAI-compatible provider.
-///
-/// All fields are `'static` so the table can live as a `const`/`static` slice.
 pub struct OpenAiCompatDef {
-    /// Config / registry name (e.g. `"deepseek"`).
     pub name: &'static str,
-    /// Model-name aliases that auto-select this provider.
     pub aliases: &'static [&'static str],
-    /// Default base URL (overridable at runtime).
     pub default_base_url: &'static str,
     pub capabilities: ProviderCapabilities,
-    /// If `Some(t)`, the `temperature` parameter is clamped to at least `t`.
-    /// Kimi K2.5 requires `temperature >= 1.0`.
-    pub min_temperature: Option<f64>,
+    /// Optional model-name substring that requires `temperature >= min_temperature`
+    /// (e.g. Kimi K2.5 requires `temperature >= 1.0`, while older moonshot models do not).
+    pub min_temperature: Option<(Option<&'static str>, f64)>,
+    /// Whether this vendor accepts `"stream_options": {"include_usage": true}`.
+    pub supports_stream_usage_option: bool,
 }
 
-// ── Provider table ───────────────────────────────────────────────────────────
-
-/// All OpenAI-compatible providers.  Order controls alias-match priority.
 pub static COMPAT_DEFS: &[OpenAiCompatDef] = &[
-    // ── International ───────────────────────────────────────────────────────
     OpenAiCompatDef {
         name: "deepseek",
         aliases: &["deepseek-chat", "deepseek-reasoner", "ds"],
@@ -66,8 +36,12 @@ pub static COMPAT_DEFS: &[OpenAiCompatDef] = &[
             native_tool_calling: true,
             vision: false,
             streaming: true,
+            reasoning: true,
+            prompt_caching: true,
+            context_window: 128_000,
         },
         min_temperature: None,
+        supports_stream_usage_option: true,
     },
     OpenAiCompatDef {
         name: "groq",
@@ -77,8 +51,12 @@ pub static COMPAT_DEFS: &[OpenAiCompatDef] = &[
             native_tool_calling: true,
             vision: false,
             streaming: true,
+            reasoning: false,
+            prompt_caching: false,
+            context_window: 128_000,
         },
         min_temperature: None,
+        supports_stream_usage_option: true,
     },
     OpenAiCompatDef {
         name: "openrouter",
@@ -88,61 +66,68 @@ pub static COMPAT_DEFS: &[OpenAiCompatDef] = &[
             native_tool_calling: true,
             vision: true,
             streaming: true,
+            reasoning: false,
+            prompt_caching: true,
+            context_window: 128_000,
         },
         min_temperature: None,
+        supports_stream_usage_option: true,
     },
     OpenAiCompatDef {
-        name: "gemini",
-        // Google exposes Gemini through an OpenAI-compatible endpoint.
-        aliases: &[
-            "gemini",
-            "gemini-2.0-flash",
-            "gemini-2.5-pro",
-            "gemini-2.5-flash",
-        ],
+        name: "gemini-compat",
+        aliases: &["gemini-openai"],
         default_base_url: "https://generativelanguage.googleapis.com/v1beta/openai",
         capabilities: ProviderCapabilities {
             native_tool_calling: true,
             vision: true,
             streaming: true,
+            reasoning: true,
+            prompt_caching: true,
+            context_window: 1_000_000,
         },
         min_temperature: None,
+        supports_stream_usage_option: true,
     },
     OpenAiCompatDef {
         name: "mistral",
-        aliases: &["mistral", "mistral-large", "codestral"],
+        aliases: &["mistral", "mistral-large", "codestral", "pixtral"],
         default_base_url: "https://api.mistral.ai/v1",
         capabilities: ProviderCapabilities {
             native_tool_calling: true,
             vision: false,
             streaming: true,
+            reasoning: false,
+            prompt_caching: false,
+            context_window: 128_000,
         },
         min_temperature: None,
+        supports_stream_usage_option: false,
     },
     OpenAiCompatDef {
         name: "xai",
-        // xAI API is fully OpenAI-compatible.
         aliases: &[
             "xai",
             "grok",
             "grok-2",
             "grok-2-vision",
-            "grok-beta",
             "grok-3",
+            "grok-4",
+            "grok-beta",
         ],
         default_base_url: "https://api.x.ai/v1",
         capabilities: ProviderCapabilities {
             native_tool_calling: true,
-            vision: true, // grok-2-vision supports image input
+            vision: true,
             streaming: true,
+            reasoning: true,
+            prompt_caching: false,
+            context_window: 128_000,
         },
         min_temperature: None,
+        supports_stream_usage_option: true,
     },
-    // ── Chinese providers ────────────────────────────────────────────────────
     OpenAiCompatDef {
         name: "qwen",
-        // Alibaba DashScope — Qwen models.
-        // Also reachable via the alias "dashscope".
         aliases: &[
             "qwen",
             "dashscope",
@@ -156,37 +141,45 @@ pub static COMPAT_DEFS: &[OpenAiCompatDef] = &[
             native_tool_calling: true,
             vision: true,
             streaming: true,
+            reasoning: true,
+            prompt_caching: false,
+            context_window: 128_000,
         },
         min_temperature: None,
+        supports_stream_usage_option: true,
     },
     OpenAiCompatDef {
         name: "glm",
-        // Zhipu AI / Z.AI — GLM models.
-        // Also reachable via the aliases "zhipu" and "zai".
         aliases: &[
             "glm", "zhipu", "zai", "glm-4", "glm-4.5", "glm-4.6", "glm-4.7", "glm-5",
         ],
         default_base_url: "https://api.z.ai/api/paas/v4",
         capabilities: ProviderCapabilities {
             native_tool_calling: true,
-            vision: true, // GLM-4V variants support vision
+            vision: true,
             streaming: true,
+            reasoning: true,
+            prompt_caching: false,
+            context_window: 128_000,
         },
         min_temperature: None,
+        supports_stream_usage_option: false,
     },
     OpenAiCompatDef {
         name: "moonshot",
-        // Moonshot AI — Kimi models.
-        // Also reachable via the alias "kimi".
         aliases: &["moonshot", "kimi", "kimi-k2.5", "kimi-latest"],
         default_base_url: "https://api.moonshot.cn/v1",
         capabilities: ProviderCapabilities {
             native_tool_calling: true,
             vision: false,
             streaming: true,
+            reasoning: true,
+            prompt_caching: false,
+            context_window: 128_000,
         },
-        // Kimi K2.5 API enforces temperature >= 1.0.
-        min_temperature: Some(1.0),
+        // Only Kimi K2.5 enforces temperature >= 1.0.
+        min_temperature: Some((Some("k2.5"), 1.0)),
+        supports_stream_usage_option: true,
     },
     OpenAiCompatDef {
         name: "minimax",
@@ -196,22 +189,34 @@ pub static COMPAT_DEFS: &[OpenAiCompatDef] = &[
             native_tool_calling: true,
             vision: false,
             streaming: true,
+            reasoning: true,
+            prompt_caching: false,
+            context_window: 128_000,
         },
         min_temperature: None,
+        supports_stream_usage_option: false,
     },
 ];
-
-// ── Runtime provider instance ────────────────────────────────────────────────
 
 pub struct OpenAiCompatProvider {
     def: &'static OpenAiCompatDef,
     key: Option<Secret<String>>,
     base_url: String,
     client: Client,
+    default_max_tokens: Option<u32>,
 }
 
 impl OpenAiCompatProvider {
     pub fn new(def: &'static OpenAiCompatDef, key: Option<&str>, url: Option<&str>) -> Self {
+        Self::with_options(def, key, url, &ProviderOptions::default())
+    }
+
+    pub fn with_options(
+        def: &'static OpenAiCompatDef,
+        key: Option<&str>,
+        url: Option<&str>,
+        opts: &ProviderOptions,
+    ) -> Self {
         Self {
             def,
             key: key.map(|s| Secret::new(s.to_string())),
@@ -219,14 +224,55 @@ impl OpenAiCompatProvider {
                 .unwrap_or(def.default_base_url)
                 .trim_end_matches('/')
                 .to_string(),
-            client: Client::new(),
+            client: build_http_client(opts.timeout_secs),
+            default_max_tokens: opts.max_tokens,
         }
     }
 
-    /// Shared request path for [`Provider::chat`] and
-    /// [`Provider::chat_with_tools`].  When `tools` is non-empty it is sent as
-    /// the OpenAI `tools` array and any `tool_calls` the model emits are parsed
-    /// back into the response.
+    fn effective_temperature(&self, model: &str, temp: f64) -> f64 {
+        match self.def.min_temperature {
+            Some((Some(needle), min)) if model.to_ascii_lowercase().contains(needle) => {
+                temp.max(min)
+            }
+            Some((None, min)) => temp.max(min),
+            _ => temp,
+        }
+    }
+
+    fn build_body(
+        &self,
+        req: &ChatRequest<'_>,
+        tools: &[ToolSpec],
+        model: &str,
+        temp: f64,
+        stream: bool,
+    ) -> Value {
+        let messages = crate::openai_proto::build_messages(req);
+        let effective_temp = self.effective_temperature(model, temp);
+
+        let mut body = serde_json::json!({
+            "model": model,
+            "messages": messages,
+            "temperature": effective_temp,
+        });
+        if let Some(mt) = req.options.max_tokens.or(self.default_max_tokens) {
+            body["max_tokens"] = Value::from(mt);
+        }
+        if let Some(ref fmt) = req.options.response_format {
+            body["response_format"] = crate::openai_proto::build_response_format(fmt);
+        }
+        if !tools.is_empty() {
+            body["tools"] = Value::Array(crate::openai_proto::build_tools(tools));
+        }
+        if stream {
+            body["stream"] = Value::Bool(true);
+            if self.def.supports_stream_usage_option {
+                body["stream_options"] = serde_json::json!({"include_usage": true});
+            }
+        }
+        body
+    }
+
     async fn chat_inner(
         &self,
         req: ChatRequest<'_>,
@@ -234,23 +280,7 @@ impl OpenAiCompatProvider {
         model: &str,
         temp: f64,
     ) -> Result<ChatResponse> {
-        let messages = crate::openai_proto::build_messages(&req);
-
-        // Respect per-provider minimum temperature constraint.
-        let effective_temp = self
-            .def
-            .min_temperature
-            .map(|min| temp.max(min))
-            .unwrap_or(temp);
-
-        let mut body = serde_json::json!({
-            "model": model,
-            "messages": messages,
-            "temperature": effective_temp,
-        });
-        if !tools.is_empty() {
-            body["tools"] = Value::Array(crate::openai_proto::build_tools(tools));
-        }
+        let body = self.build_body(&req, tools, model, temp, false);
 
         let mut builder = self
             .client
@@ -265,11 +295,7 @@ impl OpenAiCompatProvider {
 
         if !resp.status().is_success() {
             let status = resp.status().as_u16();
-            let retry_after = resp
-                .headers()
-                .get("retry-after")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.parse::<u64>().ok());
+            let retry_after = parse_retry_after(resp.headers());
             let text = resp.text().await.unwrap_or_default();
             return Err(anyhow::Error::new(ProviderError::from_status(
                 status,
@@ -280,16 +306,13 @@ impl OpenAiCompatProvider {
 
         let data: Value = resp.json().await?;
         let message = &data["choices"][0]["message"];
-
         let raw_content = message["content"].as_str().unwrap_or("").to_string();
 
-        // 1. Prefer explicit `reasoning_content` field (DeepSeek-R1 etc.)
         let explicit_reasoning = message["reasoning_content"]
             .as_str()
             .filter(|s| !s.is_empty())
             .map(str::to_string);
 
-        // 2. Fall back to stripping <think> tags from content.
         let (content, reasoning_content) = if explicit_reasoning.is_some() {
             (raw_content, explicit_reasoning)
         } else {
@@ -304,18 +327,12 @@ impl OpenAiCompatProvider {
         Ok(ChatResponse {
             content,
             reasoning_content,
+            thinking_blocks: Vec::new(),
             tool_calls: crate::openai_proto::parse_tool_calls(message),
             usage: crate::openai_proto::parse_usage(&data),
         })
     }
 
-    /// Strip `<think>…</think>` tags from `content`.
-    ///
-    /// Some models (DeepSeek-R1, QwQ, MiniMax) embed chain-of-thought
-    /// reasoning inside `<think>` tags in the `content` field rather than
-    /// using a dedicated `reasoning_content` field.
-    ///
-    /// Returns `(visible_content, thinking_content)`.
     fn strip_think_tags(content: &str) -> (String, Option<String>) {
         let mut visible = String::new();
         let mut thinking = String::new();
@@ -332,7 +349,6 @@ impl OpenAiCompatProvider {
                             remaining = &after_open[end + "</think>".len()..];
                         }
                         None => {
-                            // Unclosed <think> — treat remainder as reasoning
                             thinking.push_str(after_open);
                             break;
                         }
@@ -364,6 +380,10 @@ impl Provider for OpenAiCompatProvider {
         self.def.capabilities.clone()
     }
 
+    fn model_capabilities(&self, model: &str) -> ProviderCapabilities {
+        resolve_model_capabilities(self.name(), model, &self.def.capabilities)
+    }
+
     async fn chat(&self, req: ChatRequest<'_>, model: &str, temp: f64) -> Result<ChatResponse> {
         self.chat_inner(req, &[], model, temp).await
     }
@@ -384,23 +404,8 @@ impl Provider for OpenAiCompatProvider {
         tools: &[ToolSpec],
         model: &str,
         temp: f64,
-    ) -> Result<adaclaw_core::provider::ChatStream> {
-        let messages = crate::openai_proto::build_messages(&req);
-        let effective_temp = self
-            .def
-            .min_temperature
-            .map(|min| temp.max(min))
-            .unwrap_or(temp);
-        let mut body = serde_json::json!({
-            "model": model,
-            "messages": messages,
-            "temperature": effective_temp,
-            "stream": true,
-            "stream_options": {"include_usage": true},
-        });
-        if !tools.is_empty() {
-            body["tools"] = Value::Array(crate::openai_proto::build_tools(tools));
-        }
+    ) -> Result<ChatStream> {
+        let body = self.build_body(&req, tools, model, temp, true);
         let bearer = self.key.as_ref().map(|k| k.expose_secret().to_string());
         crate::openai_proto::stream_chat(
             &self.client,
@@ -419,33 +424,22 @@ impl Provider for OpenAiCompatProvider {
         temp: f64,
     ) -> Result<String> {
         let messages = vec![ChatMessage::new("user", msg)];
-        let req = ChatRequest {
-            messages: &messages,
-            system,
-        };
+        let req = ChatRequest::new(&messages, system);
         Ok(self.chat(req, model, temp).await?.content)
     }
 
-    /// Discover available models via `GET {base_url}/models`.
-    ///
-    /// Most OpenAI-compatible providers expose this endpoint; those that don't
-    /// will return a non-2xx response which is silently converted to `Ok(None)`.
     async fn list_models(&self) -> Result<Option<Vec<String>>> {
         let mut builder = self.client.get(format!("{}/models", self.base_url));
-
         if let Some(key) = &self.key {
             builder = builder.header("Authorization", format!("Bearer {}", key.expose_secret()));
         }
-
         let resp = match builder.send().await {
             Ok(r) => r,
-            Err(_) => return Ok(None), // unreachable host — not an error for callers
+            Err(_) => return Ok(None),
         };
-
         if !resp.status().is_success() {
-            return Ok(None); // endpoint not supported by this provider
+            return Ok(None);
         }
-
         let data: Value = resp.json().await?;
         let models: Vec<String> = data["data"]
             .as_array()
@@ -455,7 +449,6 @@ impl Provider for OpenAiCompatProvider {
                     .collect()
             })
             .unwrap_or_default();
-
         if models.is_empty() {
             Ok(None)
         } else {
@@ -464,12 +457,6 @@ impl Provider for OpenAiCompatProvider {
     }
 }
 
-// ── ProviderSpec constants for the registry ──────────────────────────────────
-
-/// Generate a `ProviderSpec` from a `COMPAT_DEFS` entry by name.
-///
-/// Called once during static initialization; panics if `name` is not found
-/// (programming error, not a runtime condition).
 pub fn spec_for(name: &'static str) -> ProviderSpec {
     let def = COMPAT_DEFS
         .iter()
@@ -481,9 +468,8 @@ pub fn spec_for(name: &'static str) -> ProviderSpec {
         aliases: def.aliases,
         local: false,
         capabilities: def.capabilities.clone(),
-        // `def` is `&'static`, so the closure is `'static` too.
-        factory: Box::new(move |key, url| {
-            Box::new(OpenAiCompatProvider::new(def, key, url))
+        factory: Box::new(move |key, url, opts| {
+            Box::new(OpenAiCompatProvider::with_options(def, key, url, opts))
                 as Box<dyn adaclaw_core::provider::Provider>
         }),
     }

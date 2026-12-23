@@ -93,7 +93,7 @@ impl ProviderError {
     /// Construct a `ProviderError` from an HTTP status code.
     pub fn from_status(status: u16, body: &str, retry_after_secs: Option<u64>) -> Self {
         let kind = match status {
-            400 => ProviderErrorKind::BadRequest,
+            400 | 404 | 405 | 413 | 415 | 422 => ProviderErrorKind::BadRequest,
             401 | 403 => ProviderErrorKind::AuthError,
             402 => ProviderErrorKind::Billing,
             408 => ProviderErrorKind::Timeout,
@@ -119,6 +119,14 @@ impl ProviderError {
 pub fn classify_error(err: &anyhow::Error) -> ProviderErrorKind {
     if let Some(pe) = err.downcast_ref::<ProviderError>() {
         return pe.kind.clone();
+    }
+    if let Some(re) = err.downcast_ref::<reqwest::Error>() {
+        if re.is_timeout() {
+            return ProviderErrorKind::Timeout;
+        }
+        if re.is_connect() {
+            return ProviderErrorKind::ServerError;
+        }
     }
 
     let s = err.to_string().to_lowercase();

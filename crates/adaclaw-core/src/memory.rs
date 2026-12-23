@@ -66,6 +66,9 @@ pub struct MemoryEntry {
     /// Topic ID — scopes Conversation entries to a specific topic thread.
     /// `None` means globally applicable (always used for Core/Global/Daily).
     pub topic: Option<String>,
+    /// Agent ID — optional namespace isolating per-agent memories.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
 }
 
 // ── Memory trait ──────────────────────────────────────────────────────────────

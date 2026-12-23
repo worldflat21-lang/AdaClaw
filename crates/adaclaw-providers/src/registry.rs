@@ -1,9 +1,16 @@
 use adaclaw_core::provider::{Provider, ProviderCapabilities};
 
-/// Boxed factory function that creates a provider instance given an optional
-/// API key and an optional base URL override.
+/// Runtime construction options forwarded from `ProviderConfig`.
+#[derive(Debug, Clone, Default)]
+pub struct ProviderOptions {
+    pub max_tokens: Option<u32>,
+    pub timeout_secs: Option<u64>,
+}
+
+/// Boxed factory function creating a provider instance with API key, base URL,
+/// and optional per-provider runtime parameters (`max_tokens`, `timeout_secs`).
 pub type ProviderFactory =
-    Box<dyn Fn(Option<&str>, Option<&str>) -> Box<dyn Provider> + Send + Sync>;
+    Box<dyn Fn(Option<&str>, Option<&str>, &ProviderOptions) -> Box<dyn Provider> + Send + Sync>;
 
 pub struct ProviderSpec {
     pub name: &'static str,
@@ -13,31 +20,20 @@ pub struct ProviderSpec {
     pub factory: ProviderFactory,
 }
 
-/// Build the full provider registry.
-///
-/// Order matters for alias matching: the first spec whose `name` or `aliases`
-/// matches the requested identifier wins.
-///
-/// Providers are grouped as follows:
-///   1. Standalone implementations (OpenAI, Anthropic, Ollama) — require
-///      custom HTTP behaviour beyond the vanilla OpenAI-compat protocol.
-///   2. OpenAI-compatible table entries via `openai_compat::spec_for` —
-///      adding a new vendor only requires a row in `COMPAT_DEFS`.
 pub fn build_registry() -> Vec<ProviderSpec> {
     vec![
-        // ── Standalone providers ─────────────────────────────────────────────
+        // ── Standalone native providers ──────────────────────────────────────
         crate::openai::spec(),
         crate::anthropic::spec(),
+        crate::gemini::spec(),
         crate::ollama::spec(),
-        // ── OpenAI-compatible providers (table-driven) ────────────────────────
-        // International
+        // ── OpenAI-compatible providers (table-driven) ───────────────────────
         crate::openai_compat::spec_for("deepseek"),
         crate::openai_compat::spec_for("groq"),
         crate::openai_compat::spec_for("openrouter"),
-        crate::openai_compat::spec_for("gemini"),
+        crate::openai_compat::spec_for("gemini-compat"),
         crate::openai_compat::spec_for("mistral"),
         crate::openai_compat::spec_for("xai"),
-        // Chinese providers
         crate::openai_compat::spec_for("qwen"),
         crate::openai_compat::spec_for("glm"),
         crate::openai_compat::spec_for("moonshot"),

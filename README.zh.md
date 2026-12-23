@@ -130,9 +130,9 @@ docker compose logs -f
 | Provider | 模型 | 说明 |
 |--|--|--|
 | **OpenRouter** | 200+ 模型 | 单 Key 接入所有模型 |
-| **OpenAI** | GPT-4o, o3, o1, … | 原生 tool-calling |
-| **Anthropic** | Claude Sonnet, Opus, … | 原生 tool-calling |
-| **Google Gemini** | Gemini Flash, Pro, … | OpenAI 兼容 |
+| **OpenAI** | GPT-4o, GPT-5, o3, o4-mini, … | 原生工具调用 + 推理模型（`developer` 角色） |
+| **Anthropic** | Claude Sonnet 4, Opus 4, … | 原生工具调用 + Prompt Caching + Extended Thinking |
+| **Google Gemini** | Gemini 2.5 Flash / Pro, … | 原生 Gemini REST + 思维链 + 视觉 |
 | **Grok（xAI）** | Grok-2, Grok-3, … | OpenAI 兼容 |
 | **DeepSeek** | deepseek-chat, deepseek-reasoner, DeepSeek-V3, DeepSeek-R1, … | 性价比高 |
 | **Ollama** | llama3, mistral, qwen, … | 完全本地，无需 API Key |
@@ -154,19 +154,19 @@ docker compose logs -f
 
 单个 Rust 二进制文件，无任何运行时依赖。内存占用 < 5 MB，冷启动 < 50 ms——树莓派、旧笔记本、5 美元 VPS 均可流畅运行。使用 `opt-level = "z"` 编译，兼顾体积与性能。
 
-### 🧠 RRF 混合记忆
+### 🧠 RRF 混合记忆（默认极轻量 + 可选本地向量档位）
 
-FTS5 关键词检索 + 本地向量嵌入（FastEmbed，AllMiniLML6v2，384 维，零 API 费用），通过 **Reciprocal Rank Fusion** 融合排名。内置话题切换检测，在每次 recall 前自动剪裁过期上下文。无需外部 Embedding 服务。
+默认构建保持极轻量：**SQLite FTS5**（`unicode61` + 中日韩 `trigram` 双索引）+ 可选远程 API Embedding（`openai-embed`）。如需纯离线本地语义检索，可通过 `cargo build --release --features local-vector` 显式启用本地 ONNX（`fastembed` 多语言 E5）+ `sqlite-vec` 档位。内置支持中文分词的话题切换检测，在每次 recall 前自动裁剪无关上下文。
 
-### 🌊 流式输出 & 👁️ 视觉输入
+### 🌊 流式输出、OpenAI 兼容端点 & 👁️ 视觉输入
 
-回复通过 Server-Sent Events **逐 token 流式**返回（`POST /v1/chat/stream`），覆盖 OpenAI、Anthropic 及所有 OpenAI 兼容 Provider——流式下仍保留原生 tool calling。可向支持视觉的模型发送**图片**：HTTP（chat 请求里的 `images`）、Telegram（图片消息）或 CLI（`/img <path>`）；daemon 仅在当前模型支持视觉时才附带图片。
+内置 Gateway 提供标准 **OpenAI 兼容接口**（`POST /v1/chat/completions` 同步与 SSE 流式、`GET /v1/models`）及 `POST /v1/chat/stream`，可直接接入 Open WebUI、Continue、Cursor 或任意 OpenAI SDK 客户端。全系 Provider 支持**逐 token 流式输出**（含思维链 delta）、原生工具调用与模型级视觉能力检测，支持通过 HTTP（`image_url` / `images`）、Telegram 或 CLI（`/img <path>`）传入图片。
 
 ### 🧩 模块化与原生生态支持
 
-#### 🔌 MCP 原生支持
+#### 🔌 基于官方 Rust MCP SDK（`rmcp`）
 
-[Model Context Protocol](https://modelcontextprotocol.io/) 同时支持 **stdio** 和 **HTTP/SSE** 两种 transport，与 Claude Desktop 配置格式兼容。在 `config.toml` 加入任意 MCP Server，即可让 Agent 直接操作 GitHub、本地浏览器、数据库——无需编写任何胶水代码。
+基于官方 Rust `rmcp` SDK 实现 [Model Context Protocol](https://modelcontextprotocol.io/)，完整支持 **stdio** 与 **Streamable HTTP** 传输层（兼容 Claude Desktop 配置格式），并映射 MCP `ToolAnnotations`（只读/并发安全属性）及非信任输出隔离。在 `config.toml` 加入任意 MCP Server，即可让 Agent 直接操作 GitHub、浏览器或数据库。
 
 #### 📨 Message Bus 解耦
 

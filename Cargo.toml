@@ -40,14 +40,17 @@ description.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[lints]
+workspace = true
+
 [dependencies]
-adaclaw-core = { path = "crates/adaclaw-core", version = "0.1.0" }
-adaclaw-providers = { path = "crates/adaclaw-providers", version = "0.1.0" }
-adaclaw-memory = { path = "crates/adaclaw-memory", version = "0.1.0" }
-adaclaw-tools = { path = "crates/adaclaw-tools", version = "0.1.0" }
-adaclaw-channels = { path = "crates/adaclaw-channels", version = "0.1.0" }
-adaclaw-security = { path = "crates/adaclaw-security", version = "0.1.0" }
-adaclaw-server = { path = "crates/adaclaw-server", version = "0.1.0" }
+adaclaw-core = { path = "crates/adaclaw-core", version = "0.1.2" }
+adaclaw-providers = { path = "crates/adaclaw-providers", version = "0.1.2" }
+adaclaw-memory = { path = "crates/adaclaw-memory", version = "0.1.2" }
+adaclaw-tools = { path = "crates/adaclaw-tools", version = "0.1.2" }
+adaclaw-channels = { path = "crates/adaclaw-channels", version = "0.1.2" }
+adaclaw-security = { path = "crates/adaclaw-security", version = "0.1.2" }
+adaclaw-server = { path = "crates/adaclaw-server", version = "0.1.2" }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 tokio = { version = "1.36", features = ["full"] }
 clap = { version = "4.5", features = ["derive"] }
@@ -64,10 +67,16 @@ async-trait = "0.1.89"
 uuid = { version = "1.8", features = ["v4"] }
 base64 = "0.22"
 
-# ── Optional performance allocator (Phase 14-P2-3) ────────────────────────────
-# Enable with `--features jemalloc` on release builds for lower fragmentation.
-# Not in `default` features to keep binary size target < 10 MB for dev builds.
+# ── Feature Tiers ─────────────────────────────────────────────────────────────
+# Default stays ultra-lightweight: SQLite FTS5 (unicode61 + CJK trigram) +
+# optional API embeddings (`openai-embed` reuses reqwest with ~0 binary bloat).
+# Opt in to local ONNX embeddings + sqlite-vec KNN with `--features local-vector`.
 [features]
+default = ["openai-embed"]
+openai-embed = ["adaclaw-memory/openai-embed"]
+fastembed = ["adaclaw-memory/fastembed"]
+sqlite-vec = ["adaclaw-memory/sqlite-vec"]
+local-vector = ["fastembed", "sqlite-vec"]
 jemalloc = ["dep:tikv-jemallocator"]
 
 [target.'cfg(not(target_env = "msvc"))'.dependencies]
@@ -75,3 +84,10 @@ tikv-jemallocator = { version = "0.6", optional = true }
 
 [dev-dependencies]
 tempfile = "3.10"
+
+[profile.release]
+opt-level = "z"
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"

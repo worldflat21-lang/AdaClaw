@@ -130,9 +130,9 @@ The bundled `docker-compose.yml` is hardened: read-only rootfs, dropped capabili
 | Provider | Models | Notes |
 |--|--|--|
 | **OpenRouter** | 200+ models | Single key for all models |
-| **OpenAI** | GPT-4o, o3, o1, … | Native tool-calling |
-| **Anthropic** | Claude Sonnet, Opus, … | Native tool-calling |
-| **Google Gemini** | Gemini Flash, Pro, … | OpenAI-compat |
+| **OpenAI** | GPT-4o, GPT-5, o3, o4-mini, … | Native tools + reasoning models (`developer` role) |
+| **Anthropic** | Claude Sonnet 4, Opus 4, … | Native tools + Prompt Caching + Extended Thinking |
+| **Google Gemini** | Gemini 2.5 Flash / Pro, … | Native Gemini REST + thinking + vision |
 | **Grok (xAI)** | Grok-2, Grok-3, … | OpenAI-compat |
 | **DeepSeek** | deepseek-chat, deepseek-reasoner, DeepSeek-V3, DeepSeek-R1, … | Cost-efficient |
 | **Ollama** | llama3, mistral, qwen, … | Fully local — no API key |
@@ -154,19 +154,19 @@ All providers stream output **token-by-token** (Server-Sent Events). `Reliabilit
 
 Single Rust binary, no runtime dependencies. RAM footprint < 5 MB, cold-start < 50 ms — runs comfortably on a Raspberry Pi, an old laptop, or a $5 VPS. Compiled with `opt-level = "z"` for maximum size and speed efficiency.
 
-### 🧠 RRF Hybrid Memory
+### 🧠 RRF Hybrid Memory (Lightweight Default + Optional Local Vector Tier)
 
-FTS5 keyword search + local vector embeddings (FastEmbed, AllMiniLML6v2, 384-dim, zero API cost) merged via **Reciprocal Rank Fusion**. Automatic topic-shift detection prunes stale context before each recall. No external embedding service needed.
+Default builds stay ultra-lightweight with **SQLite FTS5** (`unicode61` + CJK `trigram`) and optional API embeddings (`openai-embed`). For fully offline semantic KNN search, opt in to the local ONNX (`fastembed`, multilingual E5) + `sqlite-vec` tier with `cargo build --release --features local-vector`. Automatic multilingual topic-shift detection prunes stale context before each recall.
 
-### 🌊 Streaming Output & 👁️ Vision Input
+### 🌊 Streaming, OpenAI-Compatible API & 👁️ Vision Input
 
-Replies stream **token-by-token** over Server-Sent Events (`POST /v1/chat/stream`) for OpenAI, Anthropic, and every OpenAI-compatible provider — native tool calling is preserved while streaming. Send **images** to vision-capable models over HTTP (`images` in the chat request), Telegram (photo), or the CLI (`/img <path>`); the daemon attaches them only when the active model supports vision.
+The built-in Gateway exposes standard **OpenAI-compatible endpoints** (`POST /v1/chat/completions` sync & SSE streaming, `GET /v1/models`) alongside `POST /v1/chat/stream` — drop AdaClaw into Open WebUI, Continue, Cursor, or any OpenAI SDK client. All providers stream **token-by-token** with reasoning/thinking deltas, native tool calling, and per-model vision support over HTTP (`image_url` / `images`), Telegram, or CLI (`/img <path>`).
 
 ### 🧩 Modularity & Native Ecosystem Support
 
-#### 🔌 Native MCP Support
+#### 🔌 Official Rust MCP SDK (`rmcp`)
 
-[Model Context Protocol](https://modelcontextprotocol.io/) over both **stdio** and **HTTP/SSE** transports, Claude Desktop config-compatible. Any MCP server added to `config.toml` becomes a first-class tool for every agent — plug in GitHub, browser automation, or any database via MCP Server, no glue code required.
+[Model Context Protocol](https://modelcontextprotocol.io/) powered by the official Rust `rmcp` SDK over both **stdio** and **Streamable HTTP** transports, Claude Desktop config-compatible, with MCP `ToolAnnotations` mapping and untrusted-content isolation. Any MCP server added to `config.toml` becomes a first-class tool for every agent — plug in GitHub, browser automation, or any database with zero glue code.
 
 #### 📨 Message Bus Decoupling
 

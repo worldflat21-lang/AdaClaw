@@ -8,16 +8,18 @@ services:
     # build: .
     restart: unless-stopped
     environment:
-      - ADACLAW_AUTONOMY_LEVEL=full
+      - ADACLAW_AUTONOMY_LEVEL=${ADACLAW_AUTONOMY_LEVEL:-supervised}
       # 通过 .env 文件或 shell 导出变量后传入：
       # ADACLAW_BEARER_TOKEN=your-secret-token
       - ADACLAW_BEARER_TOKEN=${ADACLAW_BEARER_TOKEN:-}
       - OPENAI_API_KEY=${OPENAI_API_KEY:-}
       - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
+      - GEMINI_API_KEY=${GEMINI_API_KEY:-}
       - OPENROUTER_API_KEY=${OPENROUTER_API_KEY:-}
     volumes:
-      # 仅挂载 AdaClaw 的工作目录，宿主机其他目录完全隔离
+      # 仅挂载 AdaClaw 的工作目录和持久化数据目录，宿主机其他目录完全隔离
       - ./workspace:/app/workspace
+      - ./data:/app/.adaclaw
       - ./config.toml:/app/config.toml:ro
     ports:
       # Gateway 只绑定本地，通过 Cloudflare/Tailscale 隧道对外暴露

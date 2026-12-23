@@ -133,16 +133,16 @@ The bundled `docker-compose.yml` is hardened: read-only rootfs, dropped capabili
 | **OpenAI** | GPT-4o, GPT-5, o3, o4-mini, … | Native tools + reasoning models (`developer` role) |
 | **Anthropic** | Claude Sonnet 4, Opus 4, … | Native tools + Prompt Caching + Extended Thinking |
 | **Google Gemini** | Gemini 2.5 Flash / Pro, … | Native Gemini REST + thinking + vision |
-| **Grok (xAI)** | Grok-2, Grok-3, … | OpenAI-compat |
+| **Grok (xAI)** | Grok-3, Grok-4, … | OpenAI-compat |
 | **DeepSeek** | deepseek-chat, deepseek-reasoner, DeepSeek-V3, DeepSeek-R1, … | Cost-efficient |
-| **Ollama** | llama3, mistral, qwen, … | Fully local — no API key |
-| **Qwen (Alibaba)** | qwen-max, qwen-plus, qwen2.5-*, … | OpenAI-compat |
-| **Kimi (Moonshot)** | kimi-latest, kimi-k1.5, moonshot-v1-*, … | OpenAI-compat |
+| **Ollama** | llama3, qwen3, mistral, … | Native NDJSON streaming — no API key |
+| **Qwen (Alibaba)** | qwen3, qwen-max, qwen-plus, … | OpenAI-compat |
+| **Kimi (Moonshot)** | kimi-k2.5, kimi-latest, … | OpenAI-compat |
 | **GLM (Zhipu)** | glm-4.6, glm-4-flash, … | OpenAI-compat |
 | **Mistral · Groq · MiniMax** | — | OpenAI-compat |
 | **Any OpenAI-compat** | — | Custom `base_url` |
 
-Model names are sent to the API **as-is**, so any *current* model works without an AdaClaw update — run `adaclaw models --provider <name>` to list a provider's live catalog. Keys can be set in `config.toml` or via env vars (`OPENAI_API_KEY`, `DEEPSEEK_API_KEY`, `DASHSCOPE_API_KEY` for Qwen, `ZAI_API_KEY` for GLM, `MOONSHOT_API_KEY` for Kimi, or `ADACLAW_<NAME>_API_KEY`).
+Model names are sent to the API **as-is**, so any *current* model works without an AdaClaw update — run `adaclaw models --provider <name>` to list a provider's live catalog. Keys can be set in `config.toml` (with `${ENV_VAR}` expansion) or via env vars (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `DEEPSEEK_API_KEY`, `DASHSCOPE_API_KEY` for Qwen, `ZAI_API_KEY` for GLM, `MOONSHOT_API_KEY` for Kimi, or `ADACLAW_<NAME>_API_KEY`).
 
 All providers stream output **token-by-token** (Server-Sent Events). `ReliabilityChain` wraps any provider sequence with **exponential backoff + circuit breaker**. If one degrades, the next takes over automatically.
 
@@ -160,7 +160,22 @@ Default builds stay ultra-lightweight with **SQLite FTS5** (`unicode61` + CJK `t
 
 ### 🌊 Streaming, OpenAI-Compatible API & 👁️ Vision Input
 
-The built-in Gateway exposes standard **OpenAI-compatible endpoints** (`POST /v1/chat/completions` sync & SSE streaming, `GET /v1/models`) alongside `POST /v1/chat/stream` — drop AdaClaw into Open WebUI, Continue, Cursor, or any OpenAI SDK client. All providers stream **token-by-token** with reasoning/thinking deltas, native tool calling, and per-model vision support over HTTP (`image_url` / `images`), Telegram, or CLI (`/img <path>`).
+The built-in Gateway exposes standard **OpenAI-compatible endpoints** (`POST /v1/chat/completions` sync & SSE streaming, `GET /v1/models`) alongside `POST /v1/chat/stream` — drop AdaClaw into Open WebUI, Continue, Cursor, or any OpenAI SDK client:
+
+```bash
+curl http://127.0.0.1:8080/v1/chat/completions \
+  -H "Authorization: Bearer $ADACLAW_BEARER_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"assistant","stream":true,"messages":[{"role":"user","content":"Hello"}]}'
+```
+
+All providers stream **token-by-token** with reasoning/thinking deltas, native tool calling, and per-model vision support over HTTP (`image_url` / `images`), Telegram, or CLI (`/img <path>`).
+
+### 🧠 Modern Agent Harness & Built-in Coding Tools
+
+- **Concurrent Read-Only Tool Batching**: tools declare `ToolAnnotations` (`read_only`, `destructive`, `open_world`); read-only batches execute concurrently while mutating calls stay serialized, with per-tool timeouts and panic isolation.
+- **Built-in Workspace Tools**: `file_read`, `file_edit` (exact diff-safe replacement), `file_write` (atomic), `file_list`, `glob`, `grep`, `shell` (sanitized env), `http_request` (SSRF-pinned), and `load_skill` (progressive-disclosure `SKILL.md` loading).
+- **Turn-Safe Context Compaction & Doom-Loop Guard**: Tier-0 zero-cost pruning of old bulky tool outputs + Tier-1 model-window-aware rolling summaries that never split `tool_calls`/`tool_result` pairs, plus cross-iteration doom-loop steering and abort.
 
 ### 🧩 Modularity & Native Ecosystem Support
 
@@ -179,20 +194,20 @@ The built-in Gateway exposes standard **OpenAI-compatible endpoints** (`POST /v1
 ### 🛡️ Industrial-Grade Security (7-Layer Defense)
 
 ```
-Layer 1  Network       Gateway binds 127.0.0.1 by default; refuses 0.0.0.0 without tunnel
-Layer 2  Auth          Pairing codes + Bearer tokens + Webhook HMAC; constant-time compare
-Layer 3  Allowlist     Per-channel deny-by-default sender whitelist
+Layer 1  Network       Gateway binds 127.0.0.1 by default; SSRF IP pinning + egress allowlist
+Layer 2  Auth          Console-only pairing (`POST /v1/pair/exchange`) + Bearer + Webhook HMAC
+Layer 3  Allowlist     Per-channel deny-by-default sender whitelist (non-CLI channels)
 Layer 4  Approval      ReadOnly / Supervised / Full autonomy; inline approval via Telegram
 Layer 5  Filesystem    Workspace isolation + symlink rejection + Landlock LSM (Linux)
-Layer 6  Scrubbing     26-pattern regex strips credentials from every LLM response
+Layer 6  Scrubbing     Tool-output & streaming credential scrubbing + untrusted-content isolation
 Layer 7  Emergency     4-level estop (KillAll / NetworkKill / DomainBlock / ToolFreeze) + TOTP
 ```
 
-Rate limiting, ChaCha20-Poly1305 secret storage, and JSONL audit log (SIEM-ready) are always on.
+Rate limiting, ChaCha20-Poly1305 secret storage (with AAD), and JSONL audit log (SIEM-ready) are wired through a unified `SecurityContext`.
 
 ### 🏗️ Pluggable Architecture — Swap Anything, Break Nothing
 
-Switch your LLM provider, messaging channel, or memory backend with a single config change — no recompilation, no side effects on other subsystems. Every subsystem (`Provider`, `Channel`, `Memory`, `Tool`, `Observer`, `Tunnel`) is a Rust trait; each crate — `adaclaw-core`, `adaclaw-providers`, `adaclaw-memory`, `adaclaw-security`, `adaclaw-channels` — is independently versioned and testable.
+Switch your LLM provider, messaging channel, or memory backend with a single config change — no recompilation, no side effects on other subsystems. Every subsystem (`Provider`, `Channel`, `Memory`, `Tool`, `Observer`, `Tunnel`) is a Rust trait; all 7 library crates — `adaclaw-core`, `adaclaw-providers`, `adaclaw-memory`, `adaclaw-tools`, `adaclaw-channels`, `adaclaw-security`, `adaclaw-server` — are independently versioned and testable.
 
 ### 🤝 Multi-Agent Delegation — Parallel Brains, One Conversation
 
@@ -201,19 +216,19 @@ Assign specialized sub-agents to complex tasks. While your orchestrating agent s
 ```toml
 [agents.assistant]
 provider = "openrouter"
-model    = "anthropic/claude-3.5-sonnet"
+model    = "anthropic/claude-sonnet-4"
 
 [agents.assistant.subagents]
 allow = ["coder"]
 
 [agents.coder]
 provider    = "anthropic"
-model       = "claude-3-5-sonnet-20241022"
+model       = "claude-sonnet-4-5"
 temperature = 0.2
-tools       = ["shell", "file_read", "file_write"]
+tools       = ["shell", "file_read", "file_edit", "file_write", "glob", "grep"]
 ```
 
-`DelegateTool` spawns sub-agents asynchronously via `tokio::spawn`. The orchestrating agent stays responsive while workers run in parallel.
+`DelegateTool` supports both synchronous (`mode = "sync"`) and asynchronous (`mode = "async"`) sub-agent execution while keeping routing origin pinned to trusted runtime context.
 
 ---
 
@@ -223,11 +238,11 @@ Minimal `config.toml` for CLI chat:
 
 ```toml
 [providers.openrouter]
-api_key = "sk-or-..."
+api_key = "${OPENROUTER_API_KEY}"
 
 [agents.assistant]
 provider = "openrouter"
-model    = "anthropic/claude-3.5-sonnet"
+model    = "anthropic/claude-sonnet-4"
 
 [[routing]]
 default = true
@@ -241,17 +256,17 @@ Run `adaclaw onboard` for the guided wizard, or copy [`config.example.toml`](con
 ## CLI Reference
 
 ```
-adaclaw <COMMAND>
+adaclaw [--config <PATH>] <COMMAND>
 
 Commands:
   run      Start daemon (channels + gateway)
-  chat     Interactive CLI chat
+  chat     Interactive streaming CLI chat (reuses AgentInstance + memory + skills)
   models   List a provider's live models  [--provider <name>]
   onboard  First-run configuration wizard
   doctor   System health check
   config   Validate / inspect config  (check [--file] | version)
-  status   Show daemon status (HTTP)
-  stop     Graceful stop or emergency stop
+  status   Show daemon status (HTTP, supports Bearer auth)
+  stop     Emergency stop or graceful shutdown  [--level | --domain | --clear | --otp | --shutdown]
   skill    Manage skills  (list | install | remove | audit)
   help     Print help
 ```

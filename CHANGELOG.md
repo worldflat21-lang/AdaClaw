@@ -8,16 +8,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- **Native tool calling**: providers send tools via their API and return structured `tool_calls` (OpenAI + 10 OpenAI-compatible vendors via one impl; Anthropic content blocks). The engine runs a dual path — native when the provider supports it, text-parse fallback otherwise — forwarded through `ReliabilityChain`.
-- **System-prompt assembly**: identity + tool-call protocol + tool catalog + skills + `system_extra`, wired into the daemon and cron paths (revives the previously-unused identity/skills loaders).
-- **Streaming output**: token-by-token Server-Sent Events for OpenAI, every OpenAI-compatible provider, and Anthropic; new `POST /v1/chat/stream` endpoint, `Provider::chat_stream`, and engine streaming loop (native tool calling preserved while streaming).
-- **Vision / multimodal input**: send images to vision-capable models over HTTP (`images` in the chat request), Telegram (photo download), or the CLI (`/img <path>`); gated on the provider's vision capability.
-- **Token-aware compaction**: rolling summarization triggers on real `prompt_tokens` usage, not only message count.
-- **`adaclaw models`**: list a provider's live model catalog via `Provider::list_models()`.
-- **Env-var API keys for all providers**: conventional names (`DEEPSEEK_API_KEY`, `DASHSCOPE_API_KEY`, `ZAI_API_KEY`, `MOONSHOT_API_KEY`, …) plus the namespaced `ADACLAW_<NAME>_API_KEY` form.
+- **OpenAI-compatible Gateway API (`adaclaw-server`)**: standard `POST /v1/chat/completions` (sync JSON + SSE `chat.completion.chunk` with `reasoning_content`, `usage`, and multimodal `image_url`) and `GET /v1/models`, backed by clean `AppState` (replacing global `OnceLock` singletons), `tower-http` 16 MiB body limits, tracing, optional CORS, and graceful shutdown.
+- **Official Rust MCP SDK (`rmcp 3.17`)**: replaced hand-rolled stdio/HTTP MCP transports with `rmcp` supporting both sanitized **stdio** and **Streamable HTTP**, `mcp__<server>__<tool>` namespacing, `ToolAnnotations` mapping, rich content extraction, and untrusted-content isolation.
+- **Native Gemini Provider & Modern LLM Protocol Support**:
+  - Native Google Gemini REST (`generateContent` / `streamGenerateContent?alt=sse`, `thinkingConfig` + `thoughtSignature`, inline vision) with custom `/openai` fallback.
+  - Anthropic Prompt Caching (`cache_control: ephemeral`) and Extended Thinking (`thinking` + `signature` + `redacted_thinking` round-tripping).
+  - OpenAI reasoning model support (`o1` / `o3` / `o4` / `gpt-5`: `developer` role, `max_completion_tokens`, `reasoning_effort`, temperature omission).
+  - Native Ollama NDJSON streaming with tools, vision, and token usage.
+  - Byte-level UTF-8-safe `SseLineBuffer`, streaming `<think>` filter, model-level capabilities/context windows, and `ReliabilityChain` streaming failover with per-fallback model override.
+- **Modernized Agent Harness & Coding Tools**:
+  - Built-in `file_edit`, `glob`, and `grep` tools alongside hardened atomic `file_write` and `shell`.
+  - Concurrent read-only tool batching (via `ToolAnnotations`), serialized mutating tools, 120s per-tool timeout, panic isolation, and cross-iteration doom-loop detection.
+  - Progressive-disclosure Skills (`SKILL.md` YAML frontmatter index + on-demand `load_skill` tool).
+  - Tier-0 zero-cost tool-output pruning + Tier-1 model-context-window-aware rolling compaction aligned to turn boundaries, with real history write-back.
+- **Lightweight Default Memory + Fixed Optional Vector Tiers**:
+  - Default build stays ultra-lightweight with async `spawn_blocking` SQLite FTS5 (`unicode61` + CJK `trigram`) and API embeddings (`openai-embed`).
+  - Explicit opt-in local vector tier (`--features local-vector` / `fastembed` / `sqlite-vec`) with multilingual E5 embeddings and fixed compilation/FFI signatures; multilingual CJK topic-shift detection.
+
+### Security
+- **Unified `SecurityContext`**: wired `EstopController`, `ApprovalManager`, `RateLimiter`, `AuditLogger`, `OtpProvider`, and egress allowlists end-to-end into `AgentEngine`, tools, and `adaclaw-server`.
+- **Secure Pairing & Real Estop**: fixed `GET /pair` secret leak (now status-only; added `POST /v1/pair/exchange` with 5-attempt lockout issuing 256-bit Bearer tokens); wired `POST /v1/stop` and `adaclaw stop` to real `EstopController` + TOTP + graceful shutdown.
+- **SSRF & Sandbox Hardening**: strict `url::Url` parsing (rejects userinfo bypass), fail-closed DNS, connect-time IP pinning (`SsrfDnsResolver`) + redirect re-validation, deepest-ancestor workspace canonicalization + dangling symlink rejection, sanitized child process envs, and deny-by-default allowlists on non-CLI channels.
+- **Credential Scrubbing & Crypto**: added `StreamingScrubber`, tool-output scrubbing, PEM/vendor-token/DB-URL patterns, AAD support for ChaCha20-Poly1305 secrets, and constant-time OTP with replay protection & lockout.
+- **Delegation & MCP Isolation**: pinned `DelegateTool` routing origin strictly to trusted `ToolContext` and enforced per-agent `tools` allowlists on MCP tools.
 
 ### Changed
-- Removed the duplicate standalone `deepseek` / `openrouter` providers (superseded by the table-driven OpenAI-compatible implementation); Groq's Whisper transcription helper is retained.
+- Added `[profile.release]` (`opt-level = "z"`, `lto = "thin"`, `codegen-units = 1`, `strip = true`, `panic = "abort"`), upgraded `Dockerfile` builder to `rust:1.86-bookworm` (Rust 2024 edition), and hardened `docker-compose.yml` (`supervised` default + writable `./data:/app/.adaclaw`).
+- Unified `adaclaw chat` to reuse `AgentInstance`, streaming, memory, skills, and async stdin.
+- Removed legacy duplicate standalone `deepseek` / `openrouter` providers and hand-rolled `mcp/http.rs` & `mcp/stdio.rs`.
 
 ### Planned
 - Web UI (AdaClaw Dashboard)

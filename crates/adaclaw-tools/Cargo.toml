@@ -11,16 +11,23 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
-adaclaw-core     = { path = "../adaclaw-core", version = "0.1.0" }
-# Phase 14-B1: SSRF protection for http_request tool
-adaclaw-security = { path = "../adaclaw-security", version = "0.1.0" }
+adaclaw-core     = { path = "../adaclaw-core", version = "0.1.2" }
+adaclaw-security = { path = "../adaclaw-security", version = "0.1.2" }
 anyhow           = "1.0"
 async-trait      = "0.1"
 serde            = { version = "1.0", features = ["derive"] }
 serde_json       = "1.0"
 toml             = "0.8"
-reqwest          = { version = "0.12", default-features = false, features = ["json", "multipart", "rustls-tls"] }
+reqwest          = { version = "0.12", default-features = false, features = ["json", "multipart", "stream", "rustls-tls"] }
 tokio            = { version = "1.36", features = ["full"] }
+futures-util     = "0.3"
+regex            = "1.10"
+uuid             = { version = "1.8", features = ["v4"] }
 tracing          = "0.1"
-# Phase 14-P0-2: structured error types for library crate
 thiserror        = "1.0"
+http             = "1"
+# Official Rust Model Context Protocol SDK (MCP 2025-03-26 / 2025-06-18+ Streamable HTTP + stdio)
+rmcp             = { version = "3.17", default-features = false, features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest"] }
+
+[dev-dependencies]
+tempfile         = "3"

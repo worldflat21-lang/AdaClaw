@@ -1,19 +1,20 @@
 use adaclaw_core::memory::{Category, Memory, RecallScope};
-use adaclaw_core::tool::{Tool, ToolResult, ToolSpec};
+use adaclaw_core::tool::{Tool, ToolAnnotations, ToolResult};
 use anyhow::Result;
 use async_trait::async_trait;
 use serde_json::Value;
 use std::sync::Arc;
 
-// ── helpers ───────────────────────────────────────────────────────────────────
-
-fn parse_category(s: &str) -> Category {
+fn parse_category(s: &str) -> Result<Category> {
     match s {
-        "Core" | "core" => Category::Core,
-        "Daily" | "daily" => Category::Daily,
-        "Global" | "global" => Category::Global,
-        "Conversation" | "conversation" => Category::Conversation,
-        other => Category::Custom(other.to_string()),
+        "Core" | "core" => Ok(Category::Core),
+        "Daily" | "daily" => Ok(Category::Daily),
+        "Global" | "global" => Ok(Category::Global),
+        "Conversation" | "conversation" => Ok(Category::Conversation),
+        other => anyhow::bail!(
+            "Invalid memory category '{}'. Expected one of: Core, Daily, Global",
+            other
+        ),
     }
 }
 
@@ -29,15 +30,6 @@ fn category_label(cat: &Category) -> &'static str {
 
 // ── MemoryStoreTool ───────────────────────────────────────────────────────────
 
-/// Tool that stores a key-value pair into the long-term memory backend.
-///
-/// Parameters:
-///   - `key`      (required): unique identifier for the memory entry.
-///   - `content`  (required): text content to store.
-///   - `category` (optional): "Core" (default) | "Daily" | "Global" | "Conversation".
-///
-/// When `category` is "Global" the entry is visible to ALL agents.
-/// Defaults to "Core" (long-lived, high-priority facts).
 pub struct MemoryStoreTool {
     memory: Option<Arc<dyn Memory>>,
 }
@@ -49,12 +41,10 @@ impl Default for MemoryStoreTool {
 }
 
 impl MemoryStoreTool {
-    /// Create without a memory backend (no-op mode).
     pub fn new() -> Self {
         Self { memory: None }
     }
 
-    /// Create with an injected memory backend.
     pub fn with_memory(memory: Arc<dyn Memory>) -> Self {
         Self {
             memory: Some(memory),
@@ -73,6 +63,10 @@ impl Tool for MemoryStoreTool {
          Use `category=Core` for important persistent facts (default), \
          `category=Daily` for working notes, \
          `category=Global` for facts shared across all agents."
+    }
+
+    fn annotations(&self) -> ToolAnnotations {
+        ToolAnnotations::mutating()
     }
 
     fn parameters_schema(&self) -> Value {
@@ -97,14 +91,6 @@ impl Tool for MemoryStoreTool {
         })
     }
 
-    fn spec(&self) -> ToolSpec {
-        ToolSpec {
-            name: self.name().to_string(),
-            description: self.description().to_string(),
-            parameters: self.parameters_schema(),
-        }
-    }
-
     async fn execute(&self, args: Value) -> Result<ToolResult> {
         let key = match args["key"].as_str() {
             Some(k) if !k.is_empty() => k,
@@ -113,8 +99,7 @@ impl Tool for MemoryStoreTool {
                     success: false,
                     output: String::new(),
                     error: Some(
-                        "memory_store: 'key' is required and must be a non-empty string"
-                            .to_string(),
+                        "memory_store: 'key' is required and must be a non-empty string".into(),
                     ),
                 });
             }
@@ -127,17 +112,32 @@ impl Tool for MemoryStoreTool {
                     success: false,
                     output: String::new(),
                     error: Some(
-                        "memory_store: 'content' is required and must be a non-empty string"
-                            .to_string(),
+                        "memory_store: 'content' is required and must be a non-empty string".into(),
                     ),
                 });
             }
         };
 
-        let category = args["category"]
-            .as_str()
-            .map(parse_category)
-            .unwrap_or(Category::Core);
+        let category = match args.get("category") {
+            None | Some(Value::Null) => Category::Core,
+            Some(Value::String(s)) => match parse_category(s) {
+                Ok(c) => c,
+                Err(e) => {
+                    return Ok(ToolResult {
+                        success: false,
+                        output: String::new(),
+                        error: Some(e.to_string()),
+                    });
+                }
+            },
+            Some(other) => {
+                return Ok(ToolResult {
+                    success: false,
+                    output: String::new(),
+                    error: Some(format!("Invalid 'category': expected string, got {other}")),
+                });
+            }
+        };
 
         let memory = match &self.memory {
             Some(m) => m,
@@ -145,7 +145,7 @@ impl Tool for MemoryStoreTool {
                 return Ok(ToolResult {
                     success: false,
                     output: String::new(),
-                    error: Some("memory_store: no memory backend configured".to_string()),
+                    error: Some("memory_store: no memory backend configured".into()),
                 });
             }
         };
@@ -176,11 +176,6 @@ impl Tool for MemoryStoreTool {
 
 // ── MemoryRecallTool ──────────────────────────────────────────────────────────
 
-/// Tool that retrieves relevant memory entries by semantic/keyword search.
-///
-/// Parameters:
-///   - `query` (required): the search query.
-///   - `limit` (optional): max number of results to return (default 5, max 20).
 pub struct MemoryRecallTool {
     memory: Option<Arc<dyn Memory>>,
 }
@@ -210,8 +205,11 @@ impl Tool for MemoryRecallTool {
     }
 
     fn description(&self) -> &str {
-        "Search long-term memory for relevant facts. \
-         Returns the most relevant stored entries matching the query."
+        "Search long-term memory for relevant facts. Returns the most relevant stored entries matching the query."
+    }
+
+    fn annotations(&self) -> ToolAnnotations {
+        ToolAnnotations::read_only()
     }
 
     fn parameters_schema(&self) -> Value {
@@ -233,14 +231,6 @@ impl Tool for MemoryRecallTool {
         })
     }
 
-    fn spec(&self) -> ToolSpec {
-        ToolSpec {
-            name: self.name().to_string(),
-            description: self.description().to_string(),
-            parameters: self.parameters_schema(),
-        }
-    }
-
     async fn execute(&self, args: Value) -> Result<ToolResult> {
         let query = match args["query"].as_str() {
             Some(q) if !q.is_empty() => q,
@@ -249,17 +239,27 @@ impl Tool for MemoryRecallTool {
                     success: false,
                     output: String::new(),
                     error: Some(
-                        "memory_recall: 'query' is required and must be a non-empty string"
-                            .to_string(),
+                        "memory_recall: 'query' is required and must be a non-empty string".into(),
                     ),
                 });
             }
         };
 
-        let limit = args["limit"]
-            .as_u64()
-            .map(|n| (n as usize).min(20))
-            .unwrap_or(5);
+        let limit = match args.get("limit") {
+            None | Some(Value::Null) => 5usize,
+            Some(v) => match v.as_u64() {
+                Some(n) if n >= 1 => (n as usize).min(20),
+                _ => {
+                    return Ok(ToolResult {
+                        success: false,
+                        output: String::new(),
+                        error: Some(
+                            "memory_recall: 'limit' must be an integer between 1 and 20".into(),
+                        ),
+                    });
+                }
+            },
+        };
 
         let memory = match &self.memory {
             Some(m) => m,
@@ -267,7 +267,7 @@ impl Tool for MemoryRecallTool {
                 return Ok(ToolResult {
                     success: false,
                     output: String::new(),
-                    error: Some("memory_recall: no memory backend configured".to_string()),
+                    error: Some("memory_recall: no memory backend configured".into()),
                 });
             }
         };
@@ -306,10 +306,6 @@ impl Tool for MemoryRecallTool {
 
 // ── MemoryForgetTool ──────────────────────────────────────────────────────────
 
-/// Tool that deletes a memory entry by key.
-///
-/// Parameters:
-///   - `key` (required): the exact key of the entry to delete.
 pub struct MemoryForgetTool {
     memory: Option<Arc<dyn Memory>>,
 }
@@ -339,8 +335,11 @@ impl Tool for MemoryForgetTool {
     }
 
     fn description(&self) -> &str {
-        "Delete a specific memory entry by its exact key. \
-         Use memory_recall first to find the key you want to remove."
+        "Delete a specific memory entry by its exact key. Use memory_recall first to find the key you want to remove."
+    }
+
+    fn annotations(&self) -> ToolAnnotations {
+        ToolAnnotations::destructive()
     }
 
     fn parameters_schema(&self) -> Value {
@@ -356,14 +355,6 @@ impl Tool for MemoryForgetTool {
         })
     }
 
-    fn spec(&self) -> ToolSpec {
-        ToolSpec {
-            name: self.name().to_string(),
-            description: self.description().to_string(),
-            parameters: self.parameters_schema(),
-        }
-    }
-
     async fn execute(&self, args: Value) -> Result<ToolResult> {
         let key = match args["key"].as_str() {
             Some(k) if !k.is_empty() => k,
@@ -372,8 +363,7 @@ impl Tool for MemoryForgetTool {
                     success: false,
                     output: String::new(),
                     error: Some(
-                        "memory_forget: 'key' is required and must be a non-empty string"
-                            .to_string(),
+                        "memory_forget: 'key' is required and must be a non-empty string".into(),
                     ),
                 });
             }
@@ -385,7 +375,7 @@ impl Tool for MemoryForgetTool {
                 return Ok(ToolResult {
                     success: false,
                     output: String::new(),
-                    error: Some("memory_forget: no memory backend configured".to_string()),
+                    error: Some("memory_forget: no memory backend configured".into()),
                 });
             }
         };

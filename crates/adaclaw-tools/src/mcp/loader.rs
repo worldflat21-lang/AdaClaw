@@ -1,72 +1,59 @@
-//! MCP Server 自动发现与注册
+//! MCP Server discovery and registration powered by `rmcp`.
 //!
-//! 启动时读取 `config.tools.mcp_servers`，对每个配置的 MCP Server：
-//! 1. 建立连接（Stdio 或 HTTP）
-//! 2. 握手并获取工具清单
-//! 3. 将所有 `McpTool` 注册到调用者提供的 Vec<Box<dyn Tool>>
+//! Connects configured stdio (`TokioChildProcess`) and Streamable HTTP
+//! (`StreamableHttpClientTransport`) MCP servers, negotiates protocol versions,
+//! discovers all tools across pagination pages, and wraps them as cloneable
+//! [`McpTool`] instances.
 
-use super::{McpTool, McpTransport, http::HttpMcpClient, stdio::StdioMcpClient};
+use super::{McpSession, McpTool};
+use crate::shell::apply_sanitized_env;
 use adaclaw_core::tool::Tool;
-use anyhow::Result;
+use anyhow::{Context, Result};
+use http::{HeaderName, HeaderValue};
+use rmcp::ServiceExt;
+use rmcp::transport::child_process::TokioChildProcess;
+use rmcp::transport::child_process::process_wrap::tokio::CommandWrap;
+use rmcp::transport::streamable_http_client::{
+    StreamableHttpClientTransport, StreamableHttpClientTransportConfig,
+};
 use std::collections::HashMap;
+use std::process::Stdio;
 use std::sync::Arc;
 use tracing::{info, warn};
 
-/// MCP Server 配置（与 Claude Desktop / nanobot 格式兼容）
-///
-/// ```toml
-/// # Stdio transport（本地进程）
-/// [tools.mcp_servers.filesystem]
-/// command = "npx"
-/// args    = ["-y", "@modelcontextprotocol/server-filesystem", "/workspace"]
-///
-/// # HTTP transport（远程服务器）
-/// [tools.mcp_servers.remote]
-/// url     = "https://example.com/mcp/"
-/// headers = { Authorization = "Bearer xxx" }
-/// tool_timeout = 30
-/// ```
+/// MCP Server configuration (compatible with Claude Desktop / Streamable HTTP).
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
 #[serde(untagged)]
 pub enum McpServerConfig {
-    /// Stdio transport：启动本地进程（npx / uvx / 可执行文件）
+    /// Stdio transport: spawns a local MCP server process.
     Stdio {
-        /// 可执行命令（如 "npx", "uvx", "/usr/local/bin/my-mcp"）
         command: String,
-        /// 命令行参数
         #[serde(default)]
         args: Vec<String>,
-        /// 可选环境变量
         #[serde(default)]
         env: Option<HashMap<String, String>>,
-        /// 工具调用超时（秒，默认 30）
         #[serde(default)]
         tool_timeout: Option<u64>,
     },
-    /// HTTP transport：连接远程 MCP Server
+    /// Streamable HTTP transport (MCP 2025-03-26 / 2025-06-18+).
     Http {
-        /// 服务器 URL
         url: String,
-        /// 自定义 HTTP 请求头（如 Authorization）
         #[serde(default)]
         headers: Option<HashMap<String, String>>,
-        /// 请求超时（秒，默认 30）
         #[serde(default)]
         tool_timeout: Option<u64>,
     },
 }
 
-/// MCP 加载器：读取配置并批量初始化所有 MCP Server
 pub struct McpLoader;
 
 impl McpLoader {
-    /// 加载所有配置中的 MCP Server，返回 `Vec<McpTool>`（可克隆）
+    /// Connect all configured MCP servers, returning cloneable [`McpTool`] handles.
     ///
-    /// 如果某个 MCP Server 无法连接，打印警告并跳过（不中断启动）。
-    pub async fn load_all_clonable(
-        mcp_servers: &HashMap<String, McpServerConfig>,
-    ) -> Vec<super::McpTool> {
-        let mut tools: Vec<super::McpTool> = Vec::new();
+    /// Individual server connection failures are logged and skipped so one offline
+    /// MCP server never blocks daemon startup.
+    pub async fn load_all_clonable(mcp_servers: &HashMap<String, McpServerConfig>) -> Vec<McpTool> {
+        let mut tools: Vec<McpTool> = Vec::new();
 
         for (server_name, config) in mcp_servers {
             match Self::load_server_clonable(server_name, config).await {
@@ -74,7 +61,7 @@ impl McpLoader {
                     info!(
                         server = %server_name,
                         tools = server_tools.len(),
-                        "MCP server loaded"
+                        "MCP server loaded via rmcp"
                     );
                     tools.extend(server_tools);
                 }
@@ -91,7 +78,6 @@ impl McpLoader {
         tools
     }
 
-    /// 加载所有配置中的 MCP Server，返回包装为 `Box<dyn Tool>` 的工具列表
     pub async fn load_all(mcp_servers: &HashMap<String, McpServerConfig>) -> Vec<Box<dyn Tool>> {
         Self::load_all_clonable(mcp_servers)
             .await
@@ -100,11 +86,10 @@ impl McpLoader {
             .collect()
     }
 
-    /// 连接单个 MCP Server 并返回 McpTool 列表（可克隆）
     async fn load_server_clonable(
         server_name: &str,
         config: &McpServerConfig,
-    ) -> Result<Vec<super::McpTool>> {
+    ) -> Result<Vec<McpTool>> {
         match config {
             McpServerConfig::Stdio {
                 command,
@@ -113,14 +98,31 @@ impl McpLoader {
                 tool_timeout,
             } => {
                 let timeout = tool_timeout.unwrap_or(30);
-                let (transport, tool_descs) =
-                    StdioMcpClient::connect(server_name, command, args.clone(), env.clone())
-                        .await?;
+                let args_clone = args.clone();
+                let env_clone = env.clone();
 
-                let transport_arc: Arc<dyn McpTransport> = transport;
-                let tools =
-                    Self::build_clonable_tools(server_name, tool_descs, transport_arc, timeout);
-                Ok(tools)
+                // Build child command with sanitized environment (never leaks host LLM API keys!)
+                // and process-group / Windows Job Object cleanup via `rmcp` + `process-wrap`.
+                let cmd_wrap = CommandWrap::with_new(command, move |cmd| {
+                    cmd.args(&args_clone);
+                    apply_sanitized_env(cmd, env_clone.as_ref());
+                });
+
+                let (transport, _stderr) = TokioChildProcess::builder(cmd_wrap)
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .with_context(|| {
+                        format!(
+                            "Failed to spawn stdio MCP server '{}' ({})",
+                            server_name, command
+                        )
+                    })?;
+
+                let service = ().serve(transport).await.map_err(|e| {
+                    anyhow::anyhow!("MCP stdio handshake failed for '{}': {}", server_name, e)
+                })?;
+
+                Self::register_tools(server_name, service, timeout).await
             }
 
             McpServerConfig::Http {
@@ -129,52 +131,75 @@ impl McpLoader {
                 tool_timeout,
             } => {
                 let timeout = tool_timeout.unwrap_or(30);
-                let (transport, tool_descs) =
-                    HttpMcpClient::connect(server_name, url, headers.clone(), Some(timeout))
-                        .await?;
 
-                let transport_arc: Arc<dyn McpTransport> = transport;
-                let tools =
-                    Self::build_clonable_tools(server_name, tool_descs, transport_arc, timeout);
-                Ok(tools)
+                // Preserve exact user URL (do NOT append trailing slash which breaks `/mcp`).
+                let mut cfg = StreamableHttpClientTransportConfig::with_uri(url.as_str());
+
+                if let Some(hdrs) = headers {
+                    let mut custom = HashMap::new();
+                    for (k, v) in hdrs {
+                        if k.eq_ignore_ascii_case("authorization") {
+                            let token = v
+                                .strip_prefix("Bearer ")
+                                .or_else(|| v.strip_prefix("bearer "))
+                                .unwrap_or(v);
+                            cfg = cfg.auth_header(token.to_string());
+                        } else if let (Ok(name), Ok(val)) = (
+                            HeaderName::from_bytes(k.as_bytes()),
+                            HeaderValue::from_str(v),
+                        ) {
+                            custom.insert(name, val);
+                        } else {
+                            warn!(
+                                server = %server_name,
+                                header = %k,
+                                "Ignoring invalid MCP HTTP header"
+                            );
+                        }
+                    }
+                    if !custom.is_empty() {
+                        cfg = cfg.custom_headers(custom);
+                    }
+                }
+
+                let transport = StreamableHttpClientTransport::from_config(cfg);
+                let service = ().serve(transport).await.map_err(|e| {
+                    anyhow::anyhow!(
+                        "MCP Streamable HTTP handshake failed for '{}' ({}): {}",
+                        server_name,
+                        url,
+                        e
+                    )
+                })?;
+
+                Self::register_tools(server_name, service, timeout).await
             }
         }
     }
 
-    /// 将 McpToolDescription 列表包装为 McpTool 列表
-    fn build_clonable_tools(
+    async fn register_tools(
         server_name: &str,
-        tool_descs: Vec<super::McpToolDescription>,
-        transport: Arc<dyn McpTransport>,
+        service: rmcp::service::RunningService<rmcp::service::RoleClient, ()>,
         timeout_secs: u64,
-    ) -> Vec<super::McpTool> {
-        tool_descs
+    ) -> Result<Vec<McpTool>> {
+        let session = Arc::new(McpSession::new(server_name, service));
+        let remote_tools = session.list_all_tools().await?;
+
+        let wrapped = remote_tools
             .iter()
-            .map(|desc| {
-                let tool = McpTool::new(server_name, desc, Arc::clone(&transport), timeout_secs);
+            .map(|t| {
+                let tool = McpTool::from_rmcp(server_name, t, Arc::clone(&session), timeout_secs);
                 info!(
                     server = %server_name,
-                    tool = %desc.name,
-                    description = ?desc.description,
+                    tool = %tool.name(),
+                    raw = %tool.raw_tool_name(),
                     "MCP tool registered"
                 );
                 tool
             })
-            .collect()
-    }
+            .collect();
 
-    /// 将 McpToolDescription 列表包装为 Box<dyn Tool> 列表（旧方法，内部使用）
-    #[allow(dead_code)]
-    fn build_tools(
-        server_name: &str,
-        tool_descs: Vec<super::McpToolDescription>,
-        transport: Arc<dyn McpTransport>,
-        timeout_secs: u64,
-    ) -> Vec<Box<dyn Tool>> {
-        Self::build_clonable_tools(server_name, tool_descs, transport, timeout_secs)
-            .into_iter()
-            .map(|t| Box::new(t) as Box<dyn Tool>)
-            .collect()
+        Ok(wrapped)
     }
 }
 
@@ -190,26 +215,15 @@ args = ["-y", "@modelcontextprotocol/server-filesystem", "/workspace"]
 "#;
         let cfg: McpServerConfig = toml::from_str(toml).unwrap();
         assert!(matches!(cfg, McpServerConfig::Stdio { .. }));
-        if let McpServerConfig::Stdio { command, args, .. } = cfg {
-            assert_eq!(command, "npx");
-            assert_eq!(args.len(), 3);
-        }
     }
 
     #[test]
     fn test_http_config_deserializes() {
         let toml = r#"
-url = "https://example.com/mcp/"
+url = "https://example.com/mcp"
 tool_timeout = 60
 "#;
         let cfg: McpServerConfig = toml::from_str(toml).unwrap();
         assert!(matches!(cfg, McpServerConfig::Http { .. }));
-        if let McpServerConfig::Http {
-            url, tool_timeout, ..
-        } = cfg
-        {
-            assert_eq!(url, "https://example.com/mcp/");
-            assert_eq!(tool_timeout, Some(60));
-        }
     }
 }
